@@ -2,7 +2,7 @@
 
 patch_settlement_snapshots: settlement reads STORED SNAPSHOTS. Each post's own settlement
 writes its snapshot (T, vs, epoch); a claim's pool is assembled from the snapshots of its
-incoming links and their parents, one hop per epoch. The keeper therefore settles every post
+incoming links and their parents, one hop per epoch. The keeper therefore settles posts
 once per epoch in KEEPER ORDER — claims, then the links that hang off them, then the claims
 those links point to — so that a child's settlement reads snapshots written moments earlier in
 the same pass (topo_order over parent -> link -> child; cycles fall back to id order, which the
@@ -18,9 +18,28 @@ Signing: the same KMS keeper account as smax_keeper (reuses its built state). Sy
 worker runs it in a thread. Idempotent: a post already at the current epoch is skipped
 (read via getLastSnapshotEpoch), so re-runs and overlapping cycles are harmless.
 
+patch_keeper_budget: the pass no longer settles EVERY post. Its cost has a daily ceiling that
+does not grow with the number of posts:
+  * due each epoch — ACTIVE posts (direct stake at or above the protocol's activity threshold,
+    now or at their last settlement), everything they feed through staked links, and the staked
+    evidence one hop behind each of those. Posts whose stake changed since their last settlement
+    go first, then the largest stake;
+  * the due posts are settled until SETTLE_BUDGET_AVAX_PER_DAY is spent; the rest wait for the
+    next epoch (the contract compounds the whole gap when a post is finally settled, and a
+    user's own stake or withdrawal settles that post inline);
+  * a post that holds stake below the threshold still gains or loses at settlement, so it is
+    not left forever: any post with stake (or in the due set) that is SETTLE_MAX_AGE_EPOCHS
+    behind is settled regardless of the budget;
+  * a post with no stake, feeding nothing, is left alone — its settlement moves no VSP.
+The on-demand repair (a user hit SettleFirst) is outside the budget. Every send's cost is
+recorded as the ops metric settle_spend_avax (label epoch), which is also how a restarted
+worker knows what the epoch has already spent. A post whose stake cannot be read is treated as
+due (the pre-budget behaviour).
+
 Env: KEEPER_EPOCH_SEC (default 86400), SETTLE_KEEPER_MARGIN_SEC (default 600) — the pass
 starts this long after the boundary so the last-second stakes are in the window,
-SETTLE_KEEPER_MAX_PER_CYCLE (default 200).
+SETTLE_KEEPER_MAX_PER_CYCLE (default 200), SETTLE_BUDGET_AVAX_PER_DAY (default 0.05; 0 = no
+ceiling), SETTLE_MAX_AGE_EPOCHS (default 7).
 """
 from __future__ import annotations
 
@@ -34,9 +53,17 @@ logger = logging.getLogger(__name__)
 EPOCH_SEC = int(os.getenv("KEEPER_EPOCH_SEC", "86400"))
 MARGIN_SEC = int(os.getenv("SETTLE_KEEPER_MARGIN_SEC", "600"))
 MAX_PER_CYCLE = int(os.getenv("SETTLE_KEEPER_MAX_PER_CYCLE", "200"))
+# patch_keeper_budget
+BUDGET_WEI = int(float(os.getenv("SETTLE_BUDGET_AVAX_PER_DAY", "0.05")) * 10**18)
+MAX_AGE_EPOCHS = int(os.getenv("SETTLE_MAX_AGE_EPOCHS", "7"))
+DEFAULT_SETTLE_GAS = 300_000  # used only when the node cannot estimate
+_POLICY_ABI = [{"type": "function", "name": "minTotalStakeVSP", "stateMutability": "view",
+                "inputs": [], "outputs": [{"name": "", "type": "uint256"}]}]
 
 _last_pass_epoch = -1
-_stats = {"passes": 0, "settled": 0, "failed": 0, "last_lag_posts": 0}
+_stats = {"passes": 0, "settled": 0, "failed": 0, "last_lag_posts": 0,
+          "deferred": 0, "idle": 0, "spent_wei_epoch": 0}  # patch_keeper_budget: last pass
+_spent_mem: dict[int, int] = {}  # epoch -> wei this process has spent (fallback when the DB cannot say)
 
 
 def stats() -> dict:
@@ -107,6 +134,153 @@ def _load_graph(db):
     return posts, dependency_edges(links)
 
 
+def _load_links(db) -> list[tuple[int, int, int]]:
+    from sqlalchemy import text as T
+    return [(int(r[0]), int(r[1]), int(r[2])) for r in db.execute(
+        T("SELECT from_post_id, to_post_id, link_post_id FROM chain_link")).fetchall()]
+
+
+# ── patch_keeper_budget: which posts a pass settles ─────────────────────────────────────────
+def plan_pass(order, links, last, info, threshold, epoch, max_age):
+    """Pure planning. `order` = every post in keeper order; `links` = (parent, child, link);
+    `last` = {post: lastSnapshotEpoch}; `info` = {post: (live_total, settled_total) or None when
+    it could not be read}; `threshold` = the activity threshold in wei, or None when unknown
+    (then any stake counts as active).
+
+    Returns (daily, units, forced, idle):
+      daily  — the due posts not yet at `epoch`, most urgent first (stake changed since the last
+               settlement, then the largest stake);
+      units  — {due post: [the staked parents and links one hop behind it that are not at
+               `epoch` either, then the post]} — what settling it costs;
+      forced — posts with stake (or due) that are `max_age` or more epochs behind;
+      idle   — posts not at `epoch` that are left alone (no stake, feeding nothing)."""
+    def has(p):
+        i = info.get(p)
+        return True if i is None else (i[0] > 0 or i[1] > 0)
+
+    def core(p):
+        i = info.get(p)
+        if i is None:
+            return True
+        if not threshold or threshold <= 0:
+            return i[0] > 0 or i[1] > 0
+        return i[0] >= threshold or i[1] >= threshold
+
+    due = {p for p in order if core(p)}
+    changed = True
+    while changed:  # everything an active post feeds through a staked link, to a fixpoint
+        changed = False
+        for parent, child, link in links:
+            if parent in due and has(link) and not (link in due and child in due):
+                due.add(link)
+                due.add(child)
+                changed = True
+    incoming = defaultdict(list)
+    for parent, child, link in links:
+        incoming[child].append((parent, link))
+
+    def pending(p):
+        return last.get(p, 0) < epoch
+
+    def unit(t):
+        parents = sorted({a for a, _l in incoming.get(t, ()) if has(a) and pending(a)})
+        lks = sorted({l for _a, l in incoming.get(t, ()) if has(l) and pending(l)})
+        return parents + [l for l in lks if l not in parents] + [t]
+
+    def urgency(p):
+        i = info.get(p)
+        moved = 0 if (i is None or i[0] != i[1]) else 1
+        return (moved, -(i[0] if i else 0), p)
+
+    daily = sorted((p for p in order if p in due and pending(p)), key=urgency)
+    units = {t: unit(t) for t in daily}
+    forced = {p for p in order if pending(p) and (p in due or has(p)) and epoch - last.get(p, 0) >= max_age}
+    idle = [p for p in order if pending(p) and p not in due and p not in forced and not has(p)]
+    return daily, units, forced, idle
+
+
+def _threshold_wei(w3, engine):
+    """The protocol's activity threshold (ProtocolPolicy.minTotalStakeVSP), or None."""
+    try:
+        addr = engine.functions.protocolPolicy().call()
+        return int(w3.eth.contract(address=addr, abi=_POLICY_ABI).functions.minTotalStakeVSP().call())
+    except Exception as e:
+        logger.warning("settle_keeper: activity threshold not readable (%s) — any stake counts as active", e)
+        return None
+
+
+def _stake_info(engine, pid):
+    """(live total, total at the last settlement) in wei, or None when it cannot be read."""
+    try:
+        a, d = engine.functions.getPostTotals(pid).call()
+        return int(a) + int(d), int(engine.functions.settledTotal(pid).call())
+    except Exception:
+        return None
+
+
+def _gas_price_wei(w3) -> int:
+    """What a send is expected to pay per gas: base fee + the signer's priority (tx_signer)."""
+    try:
+        from tx_signer import TX_PRIORITY_FLOOR_WEI
+        base = int(w3.eth.get_block("latest").baseFeePerGas)
+        return base + max(int(w3.eth.max_priority_fee) * 150 // 100, int(TX_PRIORITY_FLOOR_WEI))
+    except Exception:
+        try:
+            return int(w3.eth.gas_price)
+        except Exception:
+            return 0  # unknown: the budget cannot bind this pass
+
+
+def _estimate_cost_wei(engine, keeper: str, pid: int, price: int) -> int:
+    if price <= 0:
+        return 0
+    try:
+        gas = int(engine.functions.updatePost(pid).estimate_gas({"from": keeper}))
+    except Exception:
+        gas = DEFAULT_SETTLE_GAS
+    return gas * price
+
+
+def _spent_wei(db_session_factory, epoch: int) -> int:
+    """What this epoch's settlements have cost so far: the recorded metric, or this process's
+    own count when the table cannot be read."""
+    mem = _spent_mem.get(epoch, 0)
+    try:
+        from sqlalchemy import text as T
+        db = db_session_factory()
+        try:
+            rows = db.execute(T("SELECT COALESCE(SUM(value_num), 0) FROM ops_metrics "
+                                "WHERE metric = 'settle_spend_avax' AND labels->>'epoch' = :e"),
+                              {"e": str(int(epoch))}).fetchall()
+        finally:
+            db.close()
+        return max(mem, int(float(rows[0][0]) * 10**18)) if rows else mem
+    except Exception:
+        return mem
+
+
+def _note_spend(db_session_factory, w3, epoch: int, tx_hash, estimate_wei: int, kind: str) -> int:
+    """Record what a settlement send cost (receipt, else the estimate). Never raises."""
+    cost = int(estimate_wei)
+    try:
+        r = w3.eth.get_transaction_receipt(tx_hash)
+        cost = int(r.gasUsed) * int(r.effectiveGasPrice)
+    except Exception:
+        pass
+    _spent_mem[epoch] = _spent_mem.get(epoch, 0) + cost
+    try:
+        from balance_sampler import record_metric
+        db = db_session_factory()
+        try:
+            record_metric(db, "settle_spend_avax", cost / 10**18, {"epoch": int(epoch), "kind": kind})
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning("settle_keeper: spend metric not recorded: %s", e)
+    return cost
+
+
 def one_hop(db, post_id: int) -> list[int]:
     """The posts whose snapshots `post_id`'s settlement reads, in keeper order: the parents of its
     incoming links, then those links, then the post itself. What repair_async settles."""
@@ -135,35 +309,75 @@ def poll_once(db_session_factory) -> None:
     db = db_session_factory()
     try:
         posts, edges = _load_graph(db)
+        links = _load_links(db)
     finally:
         db.close()
     order = topo_order(posts, edges)
-    pending = []
+    last = {}
     for pid in order:
         try:
-            if engine.functions.getLastSnapshotEpoch(pid).call() < current_epoch:
-                pending.append(pid)
+            last[pid] = int(engine.functions.getLastSnapshotEpoch(pid).call())
         except Exception as e:  # pre-Game-B ABI or RPC hiccup: skip this cycle, log once
             logger.warning("settle_keeper: getLastSnapshotEpoch(%d) failed: %s", pid, e)
             return
+    pending = [pid for pid in order if last[pid] < current_epoch]
     _stats["last_lag_posts"] = len(pending)
     if not pending:
         _last_pass_epoch = current_epoch
         _record_pass(db_session_factory, current_epoch, 0, 0, 0)  # a pass with nothing to do is still a pass
         return
-    logger.info("settle_keeper: epoch %d pass — %d/%d posts to settle (keeper order: claims, links, children)",
-                current_epoch, len(pending), len(order))
+    # patch_keeper_budget: settle what is due, most urgent first, within the daily budget.
+    keeper = sk._state["account"].address
+    threshold = _threshold_wei(w3, engine)
+    info = {pid: _stake_info(engine, pid) for pid in order}
+    daily, units, forced, idle = plan_pass(order, links, last, info, threshold, current_epoch, MAX_AGE_EPOCHS)
+    price = _gas_price_wei(w3)
+    est: dict[int, int] = {}
+
+    def cost(pid):
+        if pid not in est:
+            est[pid] = _estimate_cost_wei(engine, keeper, pid, price)
+        return est[pid]
+
+    spent = _spent_wei(db_session_factory, current_epoch)
+    chosen = set(forced)
+    planned = spent + sum(cost(p) for p in forced)
+    if BUDGET_WEI > 0 and forced and planned > BUDGET_WEI:
+        logger.warning("settle_keeper: %d posts are %d+ epochs behind — settled beyond the %.4f AVAX budget",
+                       len(forced), MAX_AGE_EPOCHS, BUDGET_WEI / 10**18)
+    deferred = []
+    for t in daily:
+        if t in chosen:
+            continue
+        new = [u for u in units[t] if u not in chosen]
+        c = sum(cost(u) for u in new)
+        if BUDGET_WEI <= 0 or planned + c <= BUDGET_WEI:
+            chosen.update(new)
+            planned += c
+        else:
+            deferred.append(t)
+    todo = [pid for pid in order if pid in chosen and last[pid] < current_epoch]
+    _stats["deferred"], _stats["idle"] = len(deferred), len(idle)
+    logger.info("settle_keeper: epoch %d pass — %d/%d posts to settle (keeper order: claims, links, children); "
+                "%d deferred for the budget, %d without stake left alone; budget %.4f AVAX, spent so far %.4f",
+                current_epoch, len(todo), len(order), len(deferred), len(idle),
+                BUDGET_WEI / 10**18, spent / 10**18)
     settled = failed = 0
-    for pid in pending[:MAX_PER_CYCLE]:
+    for pid in todo[:MAX_PER_CYCLE]:
         try:
             # patch_tx_fee_headroom: a send from the previous cycle may have landed late —
             # re-read before resending so an already-settled post is skipped, not reverted.
             if engine.functions.getLastSnapshotEpoch(pid).call() >= current_epoch:
                 logger.info("settle_keeper: post=%d already at epoch %d — skipped", pid, current_epoch)
                 continue
-            tx = engine.functions.updatePost(pid).build_transaction({"from": sk._state["account"].address})
+            if BUDGET_WEI > 0 and pid not in forced and spent + cost(pid) > BUDGET_WEI:
+                deferred.append(pid)  # sends ran dearer than estimated: stop short of the ceiling
+                logger.info("settle_keeper: post=%d deferred — the budget is spent", pid)
+                continue
+            tx = engine.functions.updatePost(pid).build_transaction({"from": keeper})
             tx_hash = sign_and_send(tx)  # the keeper signer raises on a receipt timeout (patch_tx_fee_headroom)
             settled += 1
+            spent += _note_spend(db_session_factory, w3, current_epoch, tx_hash, cost(pid), "pass")
             logger.info("settle_keeper: settled post=%d tx=%s", pid, tx_hash)
         except Exception as e:
             failed += 1
@@ -172,10 +386,15 @@ def poll_once(db_session_factory) -> None:
     _stats["passes"] += 1
     _stats["settled"] += settled
     _stats["failed"] += failed
-    if failed == 0 and len(pending) <= MAX_PER_CYCLE:  # any failure => the pass is retried next cycle
+    _stats["deferred"], _stats["spent_wei_epoch"] = len(deferred), spent
+    if failed == 0 and len(todo) <= MAX_PER_CYCLE:  # any failure => the pass is retried next cycle
         _last_pass_epoch = current_epoch
-    logger.info("settle_keeper: epoch %d pass done — settled=%d failed=%d", current_epoch, settled, failed)
-    _record_pass(db_session_factory, current_epoch, settled, failed, max(0, len(pending) - MAX_PER_CYCLE))
+    logger.info("settle_keeper: epoch %d pass done — settled=%d failed=%d deferred=%d spent=%.4f AVAX",
+                current_epoch, settled, failed, len(deferred), spent / 10**18)
+    _record_pass(db_session_factory, current_epoch, settled, failed,
+                 len(deferred) + max(0, len(todo) - MAX_PER_CYCLE))
+    if deferred:
+        _alert_deferred(current_epoch, len(deferred), spent)
 
 
 # ── on-demand repair (user path hit SettleFirst) ────────────────────────────────────────────
@@ -218,6 +437,7 @@ def repair_async(db_session_factory, post_id: int) -> bool:
                 tx = engine.functions.updatePost(pid).build_transaction({"from": sk2._state["account"].address})
                 tx_hash = sign_and_send(tx)
                 _stats["settled"] += 1
+                _note_spend(db_session_factory, sk2._state["w3"], current_epoch, tx_hash, 0, "repair")  # patch_keeper_budget
                 logger.info("settle_keeper: repair for post=%d settled post=%d tx=%s", post_id, pid, tx_hash)
         except Exception as e:
             logger.error("settle_keeper: repair for post=%d failed: %s", post_id, e)
@@ -232,6 +452,18 @@ def _alert(post_id: int, detail: str):
         import notify
         notify.send_alert("settle_keeper_failed", f"settlement pass failed for post {post_id}",
                           post_id=post_id, detail=detail[:300])
+    except Exception:
+        pass
+
+
+def _alert_deferred(epoch: int, n: int, spent_wei: int):
+    """patch_keeper_budget: due posts waited because the day's budget was spent — the budget is
+    too small for the stake now on the site."""
+    try:
+        import notify
+        notify.send_alert("settle_keeper_budget", f"{n} due posts were not settled in epoch {epoch}: budget spent",
+                          epoch=epoch, deferred=n, spent_avax=round(spent_wei / 10**18, 6),
+                          budget_avax=BUDGET_WEI / 10**18)
     except Exception:
         pass
 
