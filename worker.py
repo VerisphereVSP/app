@@ -324,8 +324,9 @@ async def main():
         print(f"smax keeper scheduled (interval {_sk.KEEPER_INTERVAL_SEC}s, addr {_sk.keeper_address()})", flush=True)
 
         # patch_game_b / patch_settlement_snapshots: epoch settlement pass (whitepaper v18
-        # §3.2/§4.2.6/§5.4) — settles every post once per epoch in keeper order (claims, links,
-        # children), from the same keeper account.
+        # §3.2/§4.2.6/§5.4) — once per epoch, in keeper order (claims, links, children), from the
+        # same keeper account. patch_keeper_budget: it settles the posts that are due (active
+        # stake and what it feeds), within SETTLE_BUDGET_AVAX_PER_DAY; posts with no stake are left alone.
         import settle_keeper as _stk
         async def _settle_loop():
             await asyncio.sleep(120)
@@ -337,7 +338,8 @@ async def main():
                     print(f"settle-keeper error: {_e}", flush=True)
                 await asyncio.sleep(300)
         asyncio.create_task(_settle_loop())
-        print("settle keeper scheduled (epoch pass, keeper order claims/links/children, every 300s check)", flush=True)
+        print(f"settle keeper scheduled (epoch pass, keeper order claims/links/children, every 300s check; "
+              f"budget {_stk.BUDGET_WEI / 10**18:g} AVAX/day, max age {_stk.MAX_AGE_EPOCHS} epochs)", flush=True)
     else:
         print("smax keeper: unconfigured (KEEPER_KMS_KEY/KEEPER_ADDRESS unset) — idle", flush=True)
 

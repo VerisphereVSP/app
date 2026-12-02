@@ -93,8 +93,8 @@ feeds the indexed read model.
 ### Settlement keeper (whitepaper v18 — settlement on stored snapshots)
 
 `settle_keeper.py` runs from the worker once per epoch (default 86400 s, 600 s after the
-boundary) and calls `StakeEngine.updatePost` on every post that has not settled this epoch,
-in **keeper order**: claims, then the links that hang off them, then the claims those links
+boundary) and calls `StakeEngine.updatePost` on the posts that are due and have not settled this
+epoch (see *Budget* below), in **keeper order**: claims, then the links that hang off them, then the claims those links
 point to (`topo_order` over parent → link → child; cycles fall back to id order, which the
 contract tolerates with one epoch of lag). A child's settlement reads the snapshots its
 parents and links wrote moments earlier in the same pass, so evidence counts the epoch after
@@ -104,6 +104,18 @@ When a user transaction hits `SettleFirst(postId)` (a counted snapshot older tha
 previous epoch, or an unseeded claim right after the upgrade), the relay starts a one-hop
 repair from the keeper account — that post's parents, links, then the post — so the user's
 retry settles inline. At most once per post per `SETTLE_REPAIR_COOLDOWN_SEC` (60).
+
+**Budget** (`patch_keeper_budget`). The pass does not settle every post. Each epoch the posts
+that are *due* are: posts whose direct stake is at or above the protocol's activity threshold
+(now, or at their last settlement), everything those feed through a staked link, and the staked
+evidence one hop behind each. They are settled most urgent first (stake changed since the last
+settlement, then the largest stake) until `SETTLE_BUDGET_AVAX_PER_DAY` (default 0.05; 0 = no
+ceiling) is spent; the rest wait for the next epoch, when the contract compounds the whole gap.
+Any post that holds stake and is `SETTLE_MAX_AGE_EPOCHS` (default 7) behind is settled
+regardless of the budget. A post with no stake that feeds nothing is left alone. Repairs are
+outside the budget. Each send's cost is recorded as the ops metric `settle_spend_avax`
+(labels `epoch`, `kind` = pass | repair); `settle_pass_pending` is the number of due posts that
+waited, and the `settle_keeper_budget` alert fires when it is not zero.
 
 Upgrade runbook (core `script/UpgradeSnapshots.s.sol`): the script seeds every existing
 post's first snapshot — links first, then claims in `SEED_ORDER`, then any remaining claim
