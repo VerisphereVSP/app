@@ -219,6 +219,8 @@ app.include_router(claim_resolve_router)  # patch_claim_resolve: a claim must st
 app.include_router(relay_gateway_router)
 app.include_router(pool_trade_router)  # patch_pool_trade
 app.include_router(snapshot_router)  # patch_verisnap_share
+from claim_map import router as claim_map_router  # patch_evidence_map
+app.include_router(claim_map_router)  # patch_evidence_map
 from invites import router as invites_router  # patch_invites
 app.include_router(invites_router)  # patch_invites
 from funnel import router as funnel_router  # patch_funnel
