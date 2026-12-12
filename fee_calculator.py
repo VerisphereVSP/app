@@ -246,3 +246,35 @@ def is_fee_exempt(db: Session, address: str) -> bool:
         return row is not None
     except Exception:
         return False
+
+
+# ── patch_relay_fee_quote_floor: what a relayed action is charged, given the quote the client displayed ──────────────
+# The client may send back the total it showed the user (fee_quote_vsp). It is a CAP the user is protected by, never a
+# way to pay less than the tolerance allows: a displayed total that is negative or not a finite number is refused, a
+# displayed total the recomputed fee has outgrown by more than the stale factor is refused, and the charge is never
+# below zero. (Report VS-C2, 2026-12-13: a negative displayed total skipped the stale check and zeroed the charge.)
+
+class FeeQuoteRejected(ValueError):
+    """The displayed quote cannot be honoured; the message is fit to show the user."""
+
+
+def relay_charge(recomputed_vsp: float, onchain_fee_vsp: float, displayed_vsp, exempt: bool, stale_factor: float):
+    """Returns (fee_total_vsp, fee_charge_vsp): the total the user pays and the part the relay collects itself
+    (total minus the Forwarder's own on-chain fee). Raises FeeQuoteRejected for a quote that cannot be honoured."""
+    import math
+    total = float(recomputed_vsp)
+    if exempt:
+        total = 0.0
+    elif displayed_vsp is not None:
+        try:
+            shown = float(displayed_vsp)
+        except (TypeError, ValueError):
+            raise FeeQuoteRejected("fee quote is not a number — refresh and retry")
+        if not math.isfinite(shown) or shown < 0:
+            raise FeeQuoteRejected("fee quote must be zero or more — refresh and retry")
+        if total > shown * float(stale_factor):
+            raise FeeQuoteRejected(f"fee quote expired: now {total:.4f} VSP, displayed {shown:.4f} — refresh and retry")
+        total = min(total, shown)
+    total = max(0.0, total)
+    charge = max(0.0, round(total - float(onchain_fee_vsp), 6))
+    return total, charge

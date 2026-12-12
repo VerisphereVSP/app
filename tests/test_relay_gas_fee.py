@@ -123,17 +123,12 @@ class TestOracle:
 # ── submission rule (the relay module needs a chain; test the rule in isolation) ──
 
 def charge_rule(recomputed: float, displayed, onchain: float, stale_factor=1.5, exempt=False):
-    """Mirror of the block in relay._relay_async_sync: never more than displayed;
-    stale if recomputed > displayed x factor; exempt pays nothing; the on-chain
-    part is subtracted from what the relay collects."""
-    total = recomputed
-    if displayed is not None and not exempt:
-        if total > float(displayed) * stale_factor:
-            raise ValueError("stale")
-        total = min(total, float(displayed))
-    if exempt:
-        total = 0.0
-    return total, max(0.0, round(total - onchain, 6))
+    """The rule the relay applies (fee_calculator.relay_charge, called by relay._relay_async_sync): never more than
+    displayed; stale if recomputed > displayed x factor; exempt pays nothing; the on-chain part is subtracted from what
+    the relay collects. patch_relay_fee_quote_floor: this used to be a copy of the handler's lines kept in the test,
+    which is how the two drifted apart (the copy never had the clause that let a negative quote through)."""
+    from fee_calculator import relay_charge
+    return relay_charge(recomputed, onchain, displayed, exempt, stale_factor)
 
 
 class TestSubmissionRule:
@@ -176,7 +171,7 @@ class TestSubmissionRule:
 
     def test_relay_source_contains_the_rule(self):
         src = (ROOT / "relay.py").read_text()
-        assert "fee_total_vsp = min(fee_total_vsp, float(displayed))" in src
+        assert "relay_charge(quote[\"fee_total_vsp\"], onchain_fee_vsp, body.fee_quote_vsp," in src  # patch_relay_fee_quote_floor
         assert "RELAY_FEE_QUOTE_STALE_FACTOR" in src
         assert "fee_quote_vsp=fee_total_vsp" in src
         assert 'collector' in src and '"basis": "gas"' in src

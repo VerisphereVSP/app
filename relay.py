@@ -199,7 +199,9 @@ class RelayRequest(BaseModel):
     signature: str
     permit: PermitPayload | None = None
     fee_permit: PermitPayload | None = None  # patch_relay_gas_fee: standing allowance to the COLLECTOR (relay wallet)
-    fee_quote_vsp: float | None = None       # patch_relay_gas_fee: the total the client displayed before signing
+    # patch_relay_gas_fee: the total the client displayed before signing.
+    # patch_relay_fee_quote_floor: zero or more, and a finite number — a negative one used to zero the charge (VS-C2).
+    fee_quote_vsp: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 MAX_RELAY_GAS = 3_000_000  # review F #4: req.gas is signed by the user; bound what the relay will pay for
@@ -772,16 +774,14 @@ def _relay_async_sync(body: RelayRequest, db: Session):
         # able to forward the full signed gas); the chain bills max(used, limit / 2) — quote exactly that.
         outer_limit = int(req.gas) + RELAY_OUTER_GAS_OVERHEAD
         quote = _quote_or_503(_billed_gas(outer_limit, exec_gas) + _billed_gas(RELAY_FEE_COLLECT_GAS, RELAY_FEE_COLLECT_GAS), onchain_fee_vsp)
-        fee_total_vsp = quote["fee_total_vsp"]
-        displayed = body.fee_quote_vsp
-        if displayed is not None and not _is_exempt:
-            if fee_total_vsp > float(displayed) * RELAY_FEE_QUOTE_STALE_FACTOR and float(displayed) >= 0:
-                raise HTTPException(400,
-                    f"fee quote expired: now {fee_total_vsp:.4f} VSP, displayed {float(displayed):.4f} — refresh and retry")
-            fee_total_vsp = min(fee_total_vsp, float(displayed))
-        if _is_exempt:
-            fee_total_vsp = 0.0
-        fee_charge_vsp = max(0.0, round(fee_total_vsp - onchain_fee_vsp, 6))
+        # patch_relay_fee_quote_floor: one function decides the charge (fee_calculator.relay_charge) — the displayed
+        # total caps it, a negative or non-finite one is refused, and neither figure can go below zero.
+        from fee_calculator import FeeQuoteRejected, relay_charge
+        try:
+            fee_total_vsp, fee_charge_vsp = relay_charge(quote["fee_total_vsp"], onchain_fee_vsp, body.fee_quote_vsp,
+                                                         _is_exempt, RELAY_FEE_QUOTE_STALE_FACTOR)
+        except FeeQuoteRejected as fq_err:
+            raise HTTPException(400, str(fq_err))
         fee_charge_wei = int(round(fee_charge_vsp * 1e18))
 
         vsp_c = w3.eth.contract(
