@@ -151,6 +151,10 @@ def _llm_check(text: str) -> ModerationResult:
             unavailable=True,
         )
 
+    # patch_moderation_breaker_scope: the breaker exists for a provider that is DOWN. It used to count an
+    # unparseable or verdict-less reply as a failure too, and what the model replies is steered by the text being
+    # judged — five crafted texts in five minutes opened the breaker and refused claim creation for everyone.
+    # Only a failed call counts now; a reply that cannot be read fails closed for that one text.
     try:
         from llm_provider import complete
         _nonce = secrets.token_hex(8)
@@ -164,7 +168,12 @@ def _llm_check(text: str) -> ModerationResult:
             max_tokens=100,
             temperature=0.0,
         )
+    except Exception as e:
+        logger.warning(f"LLM moderation failed (failing closed): {e}")
+        _circuit_breaker_record_failure()
+        return ModerationResult(allowed=False, reason="Moderation temporarily unavailable - please retry shortly.", unavailable=True)
 
+    try:
         clean = re.sub(r'^```json\s*|\s*```$', '', response.strip())
         # patch_bundle06_moderation_json_extract: parse the FIRST JSON
         # object out of the response. The model sometimes appends an
@@ -188,12 +197,10 @@ def _llm_check(text: str) -> ModerationResult:
         # verdict => cannot determine => fail closed (malformed verdict;
         # failing closed).
         logger.warning("LLM moderation returned malformed verdict; failing closed")
-        _circuit_breaker_record_failure()
         return ModerationResult(allowed=False, reason="Moderation temporarily unavailable - please retry shortly.", unavailable=True)
 
     except Exception as e:
-        logger.warning(f"LLM moderation failed (failing closed): {e}")
-        _circuit_breaker_record_failure()
+        logger.warning(f"LLM moderation reply unreadable (failing closed for this text): {e}")
         return ModerationResult(allowed=False, reason="Moderation temporarily unavailable - please retry shortly.", unavailable=True)
 
 

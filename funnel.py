@@ -226,8 +226,24 @@ def funnel_pixel(request: Request, step: str = Query(""), src: str | None = Quer
     return Response(content=_PIXEL, media_type="image/gif", headers={"Cache-Control": "no-store"})
 
 
+def _require_admin(request: Request) -> None:
+    """patch_funnel_report_admin: the same X-Admin-Key the other operator routes take (main.require_admin; read
+    from the environment here because main imports this module)."""
+    import hmac
+    import os
+    key = os.getenv("ADMIN_API_KEY", "")
+    if not key:
+        raise HTTPException(403, "Admin API key not configured. Set ADMIN_API_KEY env var.")
+    if not hmac.compare_digest((request.headers.get("X-Admin-Key") or "").encode(), key.encode()):
+        raise HTTPException(403, "Invalid admin key")
+
+
 @router.get("/api/funnel")
-def funnel_get(days: int = Query(14, ge=1, le=90), wallets: int = Query(0, ge=0, le=1), db: Session = Depends(get_db)):
+def funnel_get(request: Request, days: int = Query(14, ge=1, le=90), wallets: int = Query(0, ge=0, le=1), db: Session = Depends(get_db)):
+    # patch_funnel_report_admin: this report was public. It is the operator's conversion data and, with wallets=1,
+    # the list of wallets that redeemed an invitation with what each holds — and up to 100 chain reads per call.
+    # Counting (POST /api/funnel, the pixel) stays public; reading needs the admin key.
+    _require_admin(request)
     since = date.today() - timedelta(days=days - 1)
     rows = db.execute(sql_text("SELECT day, step, n FROM funnel_daily WHERE day >= :since ORDER BY day"), {"since": since}).fetchall()
     by_day: dict[str, dict[str, int]] = {}

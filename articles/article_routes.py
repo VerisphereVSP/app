@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from db import get_db
 from sqlalchemy import text as sql_text
-from rate_limit import ai_rate_limit
+from rate_limit import ai_rate_limit, spend_ai_budget
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["article"])
@@ -365,7 +365,10 @@ def _invalidate_and_rebuild(db: Session, sentence_id: int):
     """Invalidate article cache and trigger immediate background rebuild."""
     import threading
     from db import get_session_factory
-    _invalidate_and_rebuild(db, sentence_id)
+    from articles.article_store import invalidate_article_cache
+    # patch_article_cache_helper: this line called _invalidate_and_rebuild itself — every caller hit the recursion
+    # limit, so linking or inserting a sentence wrote its row and then answered 500 with the cache left stale.
+    invalidate_article_cache(db, sentence_id)
     # Find the topic key for this sentence
     try:
         row = db.execute(sql_text(
@@ -405,7 +408,7 @@ def get_article_version(topic: str, db: Session = Depends(get_db)):
 
 
 @router.get("/article/{topic:path}")
-def get_article(topic: str, db: Session = Depends(get_db)):
+def get_article(topic: str, request: Request, db: Session = Depends(get_db)):
     """Get a full article. Serves pre-built cached JSON — zero processing."""
     from articles.article_store import ensure_tables
     ensure_tables(db)
@@ -440,6 +443,9 @@ def get_article(topic: str, db: Session = Depends(get_db)):
         return _enrich_sentences(article, db)
 
     # No article at all — generate (only slow path: first visit ever)
+    # patch_ai_budget_everywhere: this is a full paid generation, reachable by a plain GET for any string or URL,
+    # and it had no budget — only the POST /generate route was metered. Reading an existing article stays free.
+    spend_ai_budget(request)
     return _generate_and_store(topic, db, refresh=False)
 
 
@@ -517,168 +523,60 @@ def _generate_and_store(topic: str, db: Session, refresh: bool) -> dict:
     return _enrich_sentences(article, db)
 
 
+MAX_ARTICLE_CLAIM_CHARS = 500  # the claim length the relay accepts
+
+
+def _onchain_post_for_text(text: str):
+    """post_id of the on-chain claim whose text this is, or None. A live registry read (the registry's own
+    duplicate check), so a claim created seconds ago is found without waiting for the indexer."""
+    from chain.check_duplicate import check_claim_exists_onchain
+    hit = check_claim_exists_onchain(text)
+    return int(hit["post_id"]) if hit and hit.get("post_id") is not None else None
+
+
 @router.post("/article/sentence/insert")
 def insert_sentence_endpoint(req: InsertRequest, db: Session = Depends(get_db)):
-    """Insert a new sentence into a section."""
-    from articles.article_store import ensure_tables, insert_sentence
-    from articles.article_gen import split_into_sentences
+    """Add a claim that exists on chain to an article section.
+
+    patch_article_write_gate: this route took any text of any length from anyone and wrote it into the article —
+    it is what the "+" button calls after creating a claim, but nothing required that a claim had been created.
+    It now accepts only text that IS an on-chain claim, stores it as one sentence already linked to that claim,
+    and adds a claim to a section at most once.
+    """
+    from articles.article_store import ensure_tables, insert_sentence, update_sentence_post_id
     ensure_tables(db)
 
-    sentences = split_into_sentences(req.text)
-    inserted = []
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(422, "text is required")
+    if len(text) > MAX_ARTICLE_CLAIM_CHARS:
+        raise HTTPException(422, f"text is longer than a claim may be ({MAX_ARTICLE_CLAIM_CHARS} characters)")
+    post_id = _onchain_post_for_text(text)
+    if post_id is None:
+        raise HTTPException(409, "Only a claim that exists on chain can be added to an article. Create the claim first.")
 
-    after_id = req.after_sentence_id
-    for sent_text in sentences:
-        sid = insert_sentence(db, req.section_id, after_id, sent_text)
+    already = db.execute(sql_text(
+        "SELECT sentence_id FROM article_sentence WHERE section_id = :sec AND post_id = :p LIMIT 1"
+    ), {"sec": req.section_id, "p": post_id}).fetchone()
+    if already:
+        return {"inserted": [{"sentence_id": already[0], "text": text, "post_id": post_id}]}
 
-        # Ensure in claim DB
-        try:
-            _ensure_sentence_in_claim_db(db, sent_text)
-        except Exception:
-            pass
-
-        # Check if already on chain
-        from sqlalchemy import text as sql_text
-        existing_post = db.execute(sql_text(
-            "SELECT post_id FROM claim WHERE LOWER(TRIM(claim_text)) = LOWER(TRIM(:t)) "
-            "AND post_id IS NOT NULL LIMIT 1"
-        ), {"t": sent_text}).fetchone()
-        existing_pid = existing_post[0] if existing_post else None
-        if existing_pid:
-            from articles.article_store import update_sentence_post_id
-            update_sentence_post_id(db, sid, existing_pid)
-            _invalidate_and_rebuild(db, sid)
-
-        inserted.append({"sentence_id": sid, "text": sent_text, "post_id": existing_pid})
-        after_id = sid  # Chain insertions
-
-    return {"inserted": inserted}
+    sid = insert_sentence(db, req.section_id, req.after_sentence_id, text)
+    try:
+        _ensure_sentence_in_claim_db(db, text)
+    except Exception:
+        pass
+    update_sentence_post_id(db, sid, post_id)
+    _invalidate_and_rebuild(db, sid)
+    return {"inserted": [{"sentence_id": sid, "text": text, "post_id": post_id}]}
 
 
 @router.post("/article/sentence/{sentence_id}/edit")
-def edit_sentence_endpoint(sentence_id: int, req: EditRequest,
-                           db: Session = Depends(get_db)):
-    """Replace a sentence: creates new sentence(s) + marks old as replaced.
-
-    The frontend is responsible for creating the on-chain challenge link
-    (new_post_id challenges old_post_id) since that requires the user's wallet.
-    """
-    from articles.article_store import (
-        ensure_tables, insert_sentence, mark_replaced,
-    )
-    from articles.article_gen import split_into_sentences
-    from sqlalchemy import text as sql_text
-    ensure_tables(db)
-
-    # Get the old sentence's section_id
-    old = db.execute(sql_text(
-        "SELECT section_id, sort_order, text, post_id FROM article_sentence "
-        "WHERE sentence_id = :id"
-    ), {"id": sentence_id}).fetchone()
-    if not old:
-        raise HTTPException(404, "Sentence not found")
-
-    section_id, old_order, old_text, old_post_id = old
-
-    # PD-04: Block editing on-chain claims
-    if old_post_id is not None:
-        raise HTTPException(400,
-            "Cannot edit an on-chain claim. "
-            "Create a new claim and link it as evidence instead.")
-
-    new_sentences = [req.new_text.strip()]
-    created = []
-
-    # PD-04: Determine if this is a friendly edit (similar meaning) or hostile.
-    # Embed old_text and new_text ONCE, share the vectors and similarity
-    # score across both the friendly-check and the section re-eval below.
-    is_friendly = True
-    _edit_old_vec = None
-    _edit_new_vec = None
-    _edit_sim = None
-    try:
-        from embedding import embed_batch
-        from similarity import cosine_similarity
-        new_text_stripped = req.new_text.strip()
-        try:
-            _vecs = embed_batch([old_text, new_text_stripped])
-            _edit_old_vec, _edit_new_vec = _vecs[0], _vecs[1]
-        except Exception:
-            from embedding import embed
-            _edit_old_vec = embed(old_text)
-            _edit_new_vec = embed(new_text_stripped)
-        _edit_sim = cosine_similarity(_edit_old_vec, _edit_new_vec)
-        is_friendly = _edit_sim >= 0.80
-        if not is_friendly:
-            logger.info("Hostile edit detected (sim=%.3f): '%s' → '%s'",
-                        _edit_sim, old_text[:40], new_text_stripped[:40])
-    except Exception:
-        pass  # Default to friendly if embedding fails
-
-    # Re-evaluate section placement if text changed significantly.
-    # Reuses _edit_sim computed above — no second embedding pass.
-    target_section_id = section_id
-    try:
-        if _edit_sim is not None and _edit_sim < 0.85:
-            from articles.claim_indexer import find_best_section
-            art_row = db.execute(sql_text(
-                "SELECT article_id FROM article_section WHERE section_id = :s"
-            ), {"s": section_id}).fetchone()
-            if art_row:
-                better_section = find_best_section(
-                    db, art_row[0], req.new_text.strip(),
-                    claim_vec=_edit_new_vec,
-                )
-                if better_section and better_section != section_id:
-                    target_section_id = better_section
-                    logger.info("Edit moved to different section: %d -> %d (sim=%.3f)",
-                                section_id, better_section, _edit_sim)
-    except Exception as e:
-        logger.debug("Section re-evaluation failed (keeping original): %s", e)
-
-    after_id = sentence_id if target_section_id == section_id else None
-    for sent_text in new_sentences:
-        new_sid = insert_sentence(db, target_section_id, after_id, sent_text)
-        try:
-            _ensure_sentence_in_claim_db(db, sent_text)
-        except Exception:
-            pass
-
-        # Check if this claim already exists on-chain
-        existing_post = db.execute(sql_text(
-            "SELECT post_id FROM claim WHERE LOWER(TRIM(claim_text)) = LOWER(TRIM(:t)) "
-            "AND post_id IS NOT NULL LIMIT 1"
-        ), {"t": sent_text}).fetchone()
-        existing_pid = existing_post[0] if existing_post else None
-        if existing_pid:
-            from articles.article_store import update_sentence_post_id
-            update_sentence_post_id(db, new_sid, existing_pid)
-            _invalidate_and_rebuild(db, new_sid)
-
-        created.append({
-            "sentence_id": new_sid,
-            "text": sent_text,
-            "post_id": existing_pid,  # Frontend can skip createClaim if already on chain
-        })
-        after_id = new_sid
-
-    # PD-04: Friendly edit = hide old sentence (user is improving the article)
-    # Hostile edit = keep old visible (user tried to change meaning)
-    if created:
-        mark_replaced(db, sentence_id, created[0]["sentence_id"])
-        if is_friendly:
-            db.execute(sql_text(
-                "UPDATE article_sentence SET is_hidden = TRUE WHERE sentence_id = :sid"
-            ), {"sid": sentence_id})
-            db.commit()
-            logger.info("Friendly edit: hid old sentence %d", sentence_id)
-
-    return {
-        "old_sentence_id": sentence_id,
-        "old_post_id": old_post_id,
-        "created": created,
-        "is_friendly": is_friendly,
-    }
+def edit_sentence_endpoint(sentence_id: int):
+    """patch_article_write_gate: retired. This route let anyone add a reworded copy of a sentence and hide the
+    original, with no identity and no limit; nothing in the app calls it. A disagreement with a claim is a
+    challenge claim on chain."""
+    raise HTTPException(410, "Editing article sentences is retired. Create a claim that challenges it instead.")
 
 
 @router.post("/article/sentence/{sentence_id}/register")
@@ -859,7 +757,8 @@ def detect_topic_endpoint(req: DetectTopicRequest, db: Session = Depends(get_db)
 
 
 @router.post("/moderate")
-def moderate_endpoint(req: CleanupRequest):
+def moderate_endpoint(req: CleanupRequest, request: Request):
+    spend_ai_budget(request, "moderate")  # patch_ai_budget_everywhere: one model call per request, was unmetered
     """Check if content passes moderation. Returns {allowed, reason}."""
     from moderation import check_content
     result = check_content(req.text)
@@ -868,7 +767,8 @@ def moderate_endpoint(req: CleanupRequest):
 
 
 @router.post("/article/{topic:path}/refresh")
-def refresh_article_endpoint(topic: str, db: Session = Depends(get_db)):
+@ai_rate_limit  # patch_ai_budget_everywhere: regenerates an article with the model; was unmetered
+def refresh_article_endpoint(topic: str, request: Request, db: Session = Depends(get_db)):
     """On-demand article refresh. Generates new content and merges with existing.
     Preserves all existing sentences and their on-chain claim links."""
     from articles.article_store import refresh_article, build_and_cache_response

@@ -637,16 +637,32 @@ async def relay_async(body: RelayRequest, request: Request, db: Session = Depend
     _reject_value_and_unknown_target(body)  # F-1
     """Async relay: submit tx, record tx_log row, return immediately."""
     import asyncio
-    sender = body.request.from_
-    if not _enter_flight(sender):  # patch_relay_one_in_flight
+    return await asyncio.to_thread(_relay_async_sync, body, db)
+
+
+def _admit_sender(sender: str, held: list) -> None:
+    """patch_relay_limit_keys: the two per-wallet controls — the rate bucket and the one-request-in-flight lock
+    (patch_relay_one_in_flight). Both used to be taken on the sender NAMED in the request, before anything proved
+    the caller held that wallet, so a stranger could spend a wallet's allowance or keep its lock busy. This runs
+    only after the forwarder signature has verified. `held` records the lock so the caller releases it."""
+    from rate_limit import RELAY_RATE_LIMIT, RELAY_RATE_WINDOW, relay_sender_allowed
+    if not relay_sender_allowed(sender):
+        raise HTTPException(429, f"Too many relay requests from this address. Limit: {RELAY_RATE_LIMIT} per {RELAY_RATE_WINDOW}s.")
+    if not _enter_flight(sender):
         raise HTTPException(429, "A request from this wallet is still being sent. Wait for it to finish, then try again.")
-    try:
-        return await asyncio.to_thread(_relay_async_sync, body, db)
-    finally:
-        _leave_flight(sender)
+    held.append(sender)
 
 
 def _relay_async_sync(body: RelayRequest, db: Session):
+    held: list = []
+    try:
+        return _relay_verified_flow(body, db, held)
+    finally:
+        for sender in held:
+            _leave_flight(sender)
+
+
+def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
     from tx_log import record_pending
     try:
         fwd = _get_forwarder()
@@ -719,8 +735,16 @@ def _relay_async_sync(body: RelayRequest, db: Session):
             raise HTTPException(400, f"Signature verification failed: {e}")
         if not is_valid:
             raise HTTPException(400, "Invalid signature")
+        _admit_sender(req.from_, held)  # patch_relay_limit_keys: per-wallet limits, now that the wallet is proven
         _constrain_permit(body.permit, req.from_)
         _constrain_permit(body.fee_permit, req.from_)
+
+        # patch_relay_free_checks_first: the memo gate and content moderation need nothing a permit grants, so
+        # they run BEFORE the relay pays gas for one. They used to run after: a request that was always going to
+        # be refused here still cost the relay its permit transactions. (The simulation further down cannot move
+        # up the same way — the action it simulates may need the allowance the permit is about to grant.)
+        _gate_memo(calldata_hex)  # patch_postreview_memo_dark: memo dark-gate (see _gate_memo above)
+        _moderate_claim(calldata_hex)  # Content moderation gate
 
         # Permits (gasless pre-grant of allowances)
         if body.permit:
@@ -732,12 +756,6 @@ def _relay_async_sync(body: RelayRequest, db: Session):
                 logger.info("Fee permit executed for %s", req.from_[:10])
             except Exception as e:
                 logger.warning("Fee permit skipped (non-fatal): %s", e)
-
-        # patch_postreview_memo_dark: memo dark-gate (see _gate_memo above)
-        _gate_memo(calldata_hex)
-
-        # Content moderation gate
-        _moderate_claim(calldata_hex)
 
         # patch_bundle06_relay_flow_verify_failclosed: any exception from verify() now
         # raises 400. Previously, exception messages lacking 'invalid' or

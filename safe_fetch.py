@@ -15,9 +15,11 @@ Rules, in order:
      the same rules and followed manually, at most MAX_REDIRECTS times.
   4. the body is streamed and cut at MAX_BYTES; only text/* and *xml/*html/*json
      content types are read at all.
-Residual: a hostname whose DNS answer changes between our resolution and the client's
-connect (rebinding) is not defended here; the fetch runs from the app container, which
-has no credentials of its own to leak, and the fetched text only feeds the LLM prompt.
+  5. patch_safe_fetch_peer: the address the client actually CONNECTED to is checked with
+     rule 2 before any of the body is read. Rules 1-2 judge a DNS answer; the HTTP client
+     resolves the name again when it connects, and a name whose answer changes in between
+     (rebinding) used to reach an address rule 2 had never seen. If the connected address
+     cannot be determined the fetch is refused.
 """
 from __future__ import annotations
 
@@ -79,6 +81,32 @@ def validate_url(url: str) -> str:
     return url
 
 
+def _peer_address(resp) -> str | None:
+    """IP the response's socket is connected to, or None if it cannot be read. The socket sits at a different
+    depth for http and https and across urllib3 versions, so several paths are tried."""
+    raw = getattr(resp, "raw", None)
+    for path in (("_fp", "fp", "raw", "_sock"), ("connection", "sock"), ("_connection", "sock"), ("_original_response", "fp", "raw", "_sock")):
+        obj = raw
+        for attr in path:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        if obj is None:
+            continue
+        try:
+            return obj.getpeername()[0]
+        except Exception:
+            continue
+    return None
+
+
+def _check_peer(resp) -> None:
+    addr = _peer_address(resp)
+    if addr is None:
+        raise UnsafeURL("could not confirm the connected address")
+    _check_ip(addr)
+
+
 def fetch_text(url: str, max_bytes: int = MAX_BYTES, timeout: int = TIMEOUT) -> tuple[str, bytes]:
     """GET a validated URL. Returns (final_url, body) with body cut at max_bytes.
     Raises UnsafeURL for any refused destination (including redirect targets) and
@@ -89,6 +117,7 @@ def fetch_text(url: str, max_bytes: int = MAX_BYTES, timeout: int = TIMEOUT) -> 
             current, timeout=timeout, allow_redirects=False, stream=True,
             headers={"User-Agent": "Verisphere/1.0"},
         ) as resp:
+            _check_peer(resp)  # patch_safe_fetch_peer: before a redirect is trusted or a byte of the body is read
             if resp.is_redirect or resp.is_permanent_redirect:
                 loc = resp.headers.get("Location")
                 if not loc:
