@@ -48,6 +48,9 @@ class _Resp:
     def __init__(self, status, headers=None, body=b""):
         self.status_code = status; self.headers = headers or {}; self._body = body
         self.is_redirect = status in (301, 302, 303, 307, 308); self.is_permanent_redirect = status in (301, 308)
+        # patch_safe_fetch_peer: the fetch reads the connected address off the socket; this stand-in is "connected" to a public one
+        _sock = type("S", (), {"getpeername": lambda s: ("1.1.1.1", 443)})()
+        self.raw = type("Raw", (), {"connection": type("C", (), {"sock": _sock})()})()
     def __enter__(self): return self
     def __exit__(self, *a): return False
     def raise_for_status(self):

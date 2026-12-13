@@ -20,6 +20,7 @@ import funnel  # noqa: E402
 import snapshot  # noqa: E402
 from db import get_db  # noqa: E402
 
+ADMIN_KEY = "test-admin-key"
 POSTS = {142: {"post_id": 142, "content_type": 0, "support_total": 4210.0, "challenge_total": 1630.0, "effective_vs": 44.0, "base_vs": 40.0, "is_active": True}}
 
 
@@ -33,6 +34,7 @@ def stub_reads(monkeypatch):
     fake_views._moderate_text = lambda text, post_id=None, db=None: text
     monkeypatch.setitem(sys.modules, "claim_views", fake_views)
     monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    monkeypatch.setenv("ADMIN_API_KEY", ADMIN_KEY)  # patch_funnel_report_admin: reading the report needs the admin key
 
 
 @pytest.fixture
@@ -53,7 +55,7 @@ def harness():
         finally:
             db.close()
     app.dependency_overrides[get_db] = _db
-    return SessionLocal, TestClient(app)
+    return SessionLocal, TestClient(app, headers={"X-Admin-Key": ADMIN_KEY})
 
 
 def rows(SessionLocal):

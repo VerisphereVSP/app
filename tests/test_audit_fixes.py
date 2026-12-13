@@ -230,11 +230,15 @@ class TestOneInFlight:
         assert ns["_enter_flight"]("0xabc") is True
 
     def test_the_handler_releases_the_sender_whatever_happens(self):
+        # patch_relay_limit_keys: the lock is taken by _admit_sender once the signature has verified, and
+        # _relay_async_sync releases whatever was taken (tests/test_audit_pass2.py exercises the behaviour)
         src = (ROOT / "relay.py").read_text(encoding="utf-8")
-        h = src[src.index("async def relay_async("):src.index("def _relay_async_sync(")]
-        assert h.index("_enter_flight(sender)") < h.index("asyncio.to_thread(_relay_async_sync")
-        assert "finally:\n        _leave_flight(sender)" in h
-        assert h.index("_refuse_if_paused()") < h.index("_enter_flight(sender)")       # refused requests hold nothing
+        wrapper = src[src.index("def _relay_async_sync("):src.index("def _relay_verified_flow(")]
+        assert "finally:\n        for sender in held:\n            _leave_flight(sender)" in wrapper
+        flow = src[src.index("def _relay_verified_flow("):]
+        assert flow.index("fwd.functions.verify(request_data).call()") < flow.index("_admit_sender(req.from_, held)") < flow.index("_execute_permit(body.permit)")
+        handler = src[src.index("async def relay_async("):src.index("def _admit_sender(")]
+        assert "_enter_flight" not in handler                                           # nothing is held on an unverified name
 
 
 # ── validation errors with NaN / Infinity ────────────────────────────────────────────

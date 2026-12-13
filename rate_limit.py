@@ -211,7 +211,52 @@ _AI_BUDGETS = {
         _int_env("VSP_ATOMICITY_RATE_WINDOW", 300),
         _int_env("VSP_ATOMICITY_DAILY_BUDGET", 5000),
     ),
+    # patch_ai_budget_everywhere: POST /api/moderate is one model call per request and had no budget at all.
+    # Its own buckets, so a flood of it cannot starve article generation or the claim-creation checks.
+    "moderate": (
+        _int_env("VSP_MODERATE_RATE_LIMIT", 30),
+        _int_env("VSP_MODERATE_RATE_WINDOW", 300),
+        _int_env("VSP_MODERATE_DAILY_BUDGET", 3000),
+    ),
 }
+
+# patch_ai_ip_daily: every budget above is "N per few minutes per address, M per day for everyone", and N held
+# for a day was larger than M — one address could spend the whole day's budget and switch the feature off for
+# every other user. No single address may now take more than 1/AI_IP_DAILY_DIVISOR of a daily budget.
+AI_IP_DAILY_DIVISOR = max(1, _int_env("VSP_AI_IP_DAILY_DIVISOR", 5))
+
+
+def _ip_daily_cap(daily: int) -> int:
+    return max(1, int(daily) // AI_IP_DAILY_DIVISOR)
+
+
+def _spend(bucket: str, ip: str, n: int, per_ip: int, window: int, daily: int, what: str, units: bool = False) -> None:
+    """One place that meters a paid call: the short per-address window, the per-address share of the day, then the
+    day's budget for everyone. Checked in that order so a refused caller never draws down the shared budget.
+    units=True meters n units (sentences) per call; otherwise each call counts once."""
+    def take(key: str, limit: int, win: int):
+        return _limiter.check_weighted(key, n, limit, win) if units else _limiter.check(key, limit, win)
+    ok, _ = take(f"{bucket}:{ip}", per_ip, window)
+    if not ok:
+        logger.warning("%s per-IP budget exceeded for %s (n=%d)", bucket, ip, n)
+        raise HTTPException(429, f"Too many {what}. Limit: {per_ip} per {window}s.")
+    ok, _ = take(f"{bucket}:ipday:{ip}", _ip_daily_cap(daily), AI_DAILY_WINDOW)
+    if not ok:
+        logger.warning("%s per-IP daily share exceeded for %s (n=%d)", bucket, ip, n)
+        raise HTTPException(429, f"Too many {what} from this network address today. Try again tomorrow.")
+    ok, _ = take(f"{bucket}:global:daily", daily, AI_DAILY_WINDOW)
+    if not ok:
+        logger.warning("%s global daily budget exhausted", bucket)
+        raise HTTPException(503, "Temporarily unavailable — daily budget reached. Try again tomorrow.")
+
+
+def spend_ai_budget(request, bucket: str = "ai") -> None:
+    """patch_ai_budget_everywhere: charge one paid model call to `bucket` for this caller, or raise 429/503.
+    For code paths that only sometimes reach a model (GET /api/article/{topic} generates on a miss), where a
+    decorator on the route would also charge the free path."""
+    per_ip, window, daily = _AI_BUDGETS.get(bucket, (AI_RATE_LIMIT, AI_RATE_WINDOW, AI_DAILY_BUDGET))
+    ip = _client_ip(request) if request is not None else "unknown"
+    _spend(bucket if bucket in _AI_BUDGETS else "ai", ip, 1, per_ip, window, daily, "AI requests")
 
 # The same idea for the per-SENTENCE (ai_batch) tier. /claims/locate needs its
 # own buckets rather than match-batch's: it fires continuously as a reader
@@ -482,23 +527,17 @@ def relay_rate_limit(func):
         # F-1 (private disclosure 2026-09): the per-address bucket resets with a
         # fresh EOA, so add a per-IP bucket the attacker cannot reset for free.
         _req = kwargs.get("request") or next((a for a in args if hasattr(a, "client")), None)
-        _ip = getattr(getattr(_req, "client", None), "host", None) or "unknown"
+        # patch_relay_limit_keys: this read the socket peer, which behind the proxy is the proxy itself — every
+        # user shared one bucket, and one machine could keep it full for all of them. _client_ip honours
+        # TRUSTED_PROXY_HOPS like every other limiter here.
+        _ip = _client_ip(_req) if _req is not None else "unknown"
         _ok, _ = _limiter.check(f"relay-ip:{_ip}", RELAY_RATE_LIMIT, RELAY_RATE_WINDOW)
         if not _ok:
             logger.warning("Relay rate limit exceeded for IP %s", _ip)
             raise HTTPException(429, "Too many relay requests from this network address.")
-        # Per-address rate limit
-        if body and hasattr(body, "request") and hasattr(body.request, "from_"):
-            addr = body.request.from_.lower()
-            key = f"relay:{addr}"
-            allowed, remaining = _limiter.check(key, RELAY_RATE_LIMIT, RELAY_RATE_WINDOW)
-            if not allowed:
-                logger.warning("Relay rate limit exceeded for address %s", addr)
-                raise HTTPException(
-                    429,
-                    f"Too many relay requests from this address. "
-                    f"Limit: {RELAY_RATE_LIMIT} per {RELAY_RATE_WINDOW}s.",
-                )
+        # patch_relay_limit_keys: the per-wallet bucket was counted HERE, on the sender named in a body nobody had
+        # verified yet, so anyone could spend a named wallet's allowance. It is now relay_sender_allowed(), called
+        # by the relay only after the wallet's own signature has checked out.
 
         # Spend-rate circuit breaker (bounds any drain shape by construction)
         if not check_relay_spend_budget():
@@ -514,6 +553,16 @@ def relay_rate_limit(func):
         return await func(*args, **kwargs)
 
     return wrapper
+
+
+def relay_sender_allowed(address: str) -> bool:
+    """patch_relay_limit_keys: the per-wallet relay bucket. Call only for a sender whose forwarder signature has
+    been verified — the key is then something only that wallet's holder can spend."""
+    addr = (address or "").lower()
+    allowed, _ = _limiter.check(f"relay:{addr}", RELAY_RATE_LIMIT, RELAY_RATE_WINDOW)
+    if not allowed:
+        logger.warning("Relay rate limit exceeded for address %s", addr)
+    return allowed
 
 
 def ai_rate_limit(func):
@@ -533,26 +582,8 @@ def ai_rate_limit(func):
                     ip = _client_ip(arg)
                     break
 
-        # Per-IP limit
-        key = f"ai:{ip}"
-        allowed, remaining = _limiter.check(key, AI_RATE_LIMIT, AI_RATE_WINDOW)
-        if not allowed:
-            logger.warning("AI rate limit exceeded for IP %s", ip)
-            raise HTTPException(
-                429,
-                f"Too many AI requests. Limit: {AI_RATE_LIMIT} per {AI_RATE_WINDOW // 60} minutes.",
-            )
-
-        # Global daily budget
-        key_global = "ai:global:daily"
-        allowed_g, _ = _limiter.check(key_global, AI_DAILY_BUDGET, AI_DAILY_WINDOW)
-        if not allowed_g:
-            logger.warning("Global AI daily budget exhausted")
-            raise HTTPException(
-                503,
-                "AI generation temporarily unavailable — daily budget reached. "
-                "Try again tomorrow.",
-            )
+        # patch_ai_ip_daily: per-IP window, per-IP share of the day, then the day's budget for everyone
+        _spend("ai", ip, 1, AI_RATE_LIMIT, AI_RATE_WINDOW, AI_DAILY_BUDGET, "AI requests")
 
         return func(*args, **kwargs)
 
@@ -601,25 +632,13 @@ def public_endpoint(path: str, cost_tier: str = "cheap", budget: str | None = No
                 per_ip, window, daily = _AI_BATCH_BUDGETS.get(
                     bucket, (AI_BATCH_SENT_LIMIT, AI_BATCH_SENT_WINDOW, AI_BATCH_SENT_DAILY),
                 )
-                ok_ip, _ = _limiter.check_weighted(f"{bucket}:{ip}", n, per_ip, window)
-                if not ok_ip:
-                    logger.warning("ai_batch per-IP sentence budget exceeded for %s (n=%d, bucket=%s)", ip, n, bucket)
-                    raise HTTPException(429, f"Too many sentences. Limit: {per_ip} per {window}s.")
-                ok_g, _ = _limiter.check_weighted(f"{bucket}:global:daily", n, daily, AI_DAILY_WINDOW)
-                if not ok_g:
-                    logger.warning("ai_batch global daily sentence budget exhausted (bucket=%s)", bucket)
-                    raise HTTPException(503, "Batch match temporarily unavailable — daily budget reached.")
+                _spend(bucket, ip, n, per_ip, window, daily, "sentences", units=True)  # patch_ai_ip_daily
             elif cost_tier == "ai":
                 bucket = budget if budget in _AI_BUDGETS else "ai"
                 per_ip, window, daily = _AI_BUDGETS.get(
                     bucket, (AI_RATE_LIMIT, AI_RATE_WINDOW, AI_DAILY_BUDGET),
                 )
-                ok_ip, _ = _limiter.check(f"{bucket}:{ip}", per_ip, window)
-                if not ok_ip:
-                    raise HTTPException(429, f"Too many AI requests. Limit: {per_ip} per {window // 60} minutes.")
-                ok_g, _ = _limiter.check(f"{bucket}:global:daily", daily, AI_DAILY_WINDOW)
-                if not ok_g:
-                    raise HTTPException(503, "AI temporarily unavailable — daily budget reached.")
+                _spend(bucket, ip, 1, per_ip, window, daily, "AI requests")  # patch_ai_ip_daily
             # "cheap": general middleware limit already applies
 
             return func(*args, **kwargs)
