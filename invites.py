@@ -128,17 +128,37 @@ def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
     return tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
 
 
+class PayoutUnconfirmed(Exception):
+    """patch_invite_claim_first: the payout transaction was SENT but no receipt arrived in time, so the VSP may still
+    move. The invitation must stay closed (reopening it could pay twice); the hash is kept for reconciliation."""
+
+    def __init__(self, tx_hash: str):
+        super().__init__(f"payout {tx_hash} sent, not confirmed")
+        self.tx_hash = tx_hash
+
+
 def escrow_pay(to: str, amount_wei: int) -> str:
-    """transfer(escrow → to, amount). Returns the tx hash."""
+    """transfer(escrow → to, amount). Returns the tx hash once the transfer is confirmed.
+    Raises PayoutUnconfirmed if it was sent and no receipt came (do NOT reopen the invitation); any other exception
+    means nothing moved: the send failed, or the transfer reverted."""
     from web3 import Web3
     from relay_wallet import w3, account, sign_and_send
     tx = _token().functions.transfer(Web3.to_checksum_address(to), amount_wei) \
         .build_transaction({"from": account.address, "gas": 120_000})
-    tx_hash = sign_and_send(tx)
-    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+    try:
+        tx_hash = sign_and_send(tx)
+    except Exception as e:
+        if type(e).__name__ == "TxTimeoutError" and getattr(e, "tx_hash", None):
+            raise PayoutUnconfirmed(str(e.tx_hash))
+        raise
+    h = tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
+    try:
+        receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+    except Exception:
+        raise PayoutUnconfirmed(h)
     if receipt.status == 0:
         raise HTTPException(502, "Escrow payout reverted on-chain")
-    return tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
+    return h
 
 
 def vsp_balance(address: str) -> int:
@@ -207,10 +227,49 @@ def _has_stake(db: Session, address: str) -> bool:
         return False
 
 
-def _close(db: Session, h: str, status: str, refund_tx: str | None) -> None:
-    db.execute(sql_text("UPDATE invite_code SET status = :st, closed_at = :now, refund_tx = :tx WHERE code_hash = :h AND status = 'open'"),
-               {"st": status, "now": _now(), "tx": refund_tx, "h": h})
+# patch_invite_claim_first: an invitation's VSP leaves escrow at most once. Every payout — redemption, revocation,
+# expiry refund — first CLAIMS the row with a conditional update (status = 'open' → its final status) and pays only if
+# that update changed exactly one row. Before this, revocation and expiry paid first and closed afterwards, so two
+# requests in flight (the payout waits for a receipt) each saw 'open' and each paid: a sponsor could be refunded more
+# than once, or be refunded while the code was being redeemed, out of other people's escrow.
+
+def _claim(db: Session, h: str, status: str) -> bool:
+    """open → status, atomically. True for the one caller that may pay."""
+    n = db.execute(sql_text("UPDATE invite_code SET status = :st, closed_at = :now WHERE code_hash = :h AND status = 'open'"),
+                   {"st": status, "now": _now(), "h": h}).rowcount
     db.commit()
+    return n == 1
+
+
+def _reopen(db: Session, h: str, status: str) -> None:
+    """Undo a claim whose payout moved nothing (and only then)."""
+    db.execute(sql_text("UPDATE invite_code SET status = 'open', closed_at = NULL WHERE code_hash = :h AND status = :st AND refund_tx IS NULL"),
+               {"h": h, "st": status})
+    db.commit()
+
+
+def _record_refund(db: Session, h: str, tx: str) -> None:
+    db.execute(sql_text("UPDATE invite_code SET refund_tx = :tx WHERE code_hash = :h"), {"tx": tx, "h": h})
+    db.commit()
+
+
+def _refund(db: Session, row: dict, status: str) -> tuple[str, bool]:
+    """Claim, then pay the sponsor back. Returns (tx hash, confirmed). Raises HTTPException(409) if the invitation is
+    no longer open, and whatever the payout raised if nothing moved (the invitation is open again)."""
+    h = row["code_hash"]
+    if not _claim(db, h, status):
+        raise HTTPException(409, "This invitation is no longer open")
+    try:
+        tx = escrow_pay(row["sponsor"], int(row["amount_wei"]))
+    except PayoutUnconfirmed as u:
+        _record_refund(db, h, u.tx_hash)
+        logger.error("invite refund %s for %s sent but UNCONFIRMED — invitation stays %s; reconcile", u.tx_hash, h[:12], status)
+        return u.tx_hash, False
+    except Exception:
+        _reopen(db, h, status)
+        raise
+    _record_refund(db, h, tx)
+    return tx, True
 
 
 def expire_due(db: Session, limit: int = 50) -> int:
@@ -221,11 +280,14 @@ def expire_due(db: Session, limit: int = 50) -> int:
         row = _row(r)
         if _as_dt(row["expires_at"]) <= now:
             try:
-                tx = escrow_pay(row["sponsor"], int(row["amount_wei"]))
+                _refund(db, row, "expired")
+            except HTTPException as e:
+                if e.status_code != 409:   # 409: another request is refunding or redeeming it — theirs to pay
+                    logger.warning("invite expiry refund failed for %s: %s", row["code_hash"][:12], e.detail)
+                continue
             except Exception as e:
                 logger.warning("invite expiry refund failed for %s: %s", row["code_hash"][:12], e)
                 continue
-            _close(db, row["code_hash"], "expired", tx)
             n += 1
             if n >= limit:
                 break
@@ -356,8 +418,16 @@ def invites_redeem(body: RedeemIn, db: Session = Depends(get_db)):
         raise HTTPException(409, "This invitation was just redeemed")
     try:
         tx = escrow_pay(addr, int(row["amount_wei"]))
+    except PayoutUnconfirmed as u:
+        # patch_invite_claim_first: sent but not confirmed — the code stays redeemed (reopening it could pay twice)
+        db.execute(sql_text("UPDATE invite_code SET redeem_tx = :tx WHERE code_hash = :h"), {"tx": u.tx_hash, "h": h})
+        db.commit()
+        logger.error("invite payout %s for %s sent but UNCONFIRMED — invitation stays redeemed; reconcile", u.tx_hash, h[:12])
+        _tx_log(db, u.tx_hash, addr, "invite_redeem", Decimal(int(row["amount_wei"])) / WEI)
+        return {"amount_vsp": row["amount_vsp"], "tx_hash": u.tx_hash, "status": "redeemed", "pending": True}
     except Exception as e:
-        db.execute(sql_text("UPDATE invite_code SET status = 'open', redeemed_by = NULL, redeemed_at = NULL WHERE code_hash = :h"), {"h": h})
+        db.execute(sql_text("UPDATE invite_code SET status = 'open', redeemed_by = NULL, redeemed_at = NULL "
+                            "WHERE code_hash = :h AND status = 'redeemed' AND redeemed_by = :a AND redeem_tx IS NULL"), {"h": h, "a": addr})
         db.commit()
         raise HTTPException(502, f"Payout failed, the invitation is still open: {str(e)[:200]}")
     db.execute(sql_text("UPDATE invite_code SET redeem_tx = :tx WHERE code_hash = :h"), {"tx": tx, "h": h})
@@ -384,10 +454,18 @@ def invites_revoke(body: RevokeIn, db: Session = Depends(get_db)):
         raise HTTPException(403, "Only the sponsor can revoke this invitation")
     if row["status"] != "open":
         raise HTTPException(409, f"This invitation was already {row['status']}")
-    tx = escrow_pay(row["sponsor"], int(row["amount_wei"]))
-    _close(db, body.code_hash, "revoked", tx)
+    # patch_invite_claim_first: claim the row, then pay — one refund per invitation even with requests in flight
+    try:
+        tx, confirmed = _refund(db, row, "revoked")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"Refund failed, the invitation is still open: {str(e)[:200]}")
     _tx_log(db, tx, row["sponsor"], "invite_refund", Decimal(int(row["amount_wei"])) / WEI)
-    return {"status": "revoked", "refund_tx": tx, "amount_vsp": row["amount_vsp"]}
+    out = {"status": "revoked", "refund_tx": tx, "amount_vsp": row["amount_vsp"]}
+    if not confirmed:
+        out["pending"] = True
+    return out
 
 
 @router.get("/api/invites")

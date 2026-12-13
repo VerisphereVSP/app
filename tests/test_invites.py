@@ -292,3 +292,149 @@ class TestEscrow:
         ddl = "\n".join(l for l in raw.splitlines() if not l.startswith("--"))
         for banned in ("ip ", "email", "phone", "name ", "cookie", "user_agent"):
             assert banned not in ddl, banned
+
+
+# ── patch_invite_claim_first: an invitation's VSP leaves escrow at most once ────────────────────────────────────────────
+# The payout waits for a receipt, so a second request can arrive while the first is paying. These tests force that
+# interleaving: the second request is made from inside the (fake) payout of the first.
+
+def _signed_revoke(h):
+    from eth_account.messages import encode_defunct
+    ts = int(time.time())
+    sig = sponsor_account().sign_message(encode_defunct(text=invites.revoke_message(h, ts))).signature.hex()
+    return {"code_hash": h, "ts": ts, "signature": sig if sig.startswith("0x") else "0x" + sig}
+
+
+def _interleave(monkeypatch, chain, second_request):
+    """While the first payout is in flight, run second_request(); returns a dict that receives its response."""
+    real_pay = chain.escrow_pay
+    state = {"depth": 0, "inner": None}
+
+    def pay(to, amount):
+        if state["depth"] == 0:
+            state["depth"] = 1
+            state["inner"] = second_request()
+        return real_pay(to, amount)
+
+    monkeypatch.setattr(invites, "escrow_pay", pay)
+    return state
+
+
+class TestOnePayoutPerInvitation:
+    def test_two_revokes_in_flight_refund_once(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        inv = issue(c, amount="100")
+        body = _signed_revoke(inv["code_hash"])
+        state = _interleave(monkeypatch, chain, lambda: c.post("/api/invites/revoke", json=body))
+        r = c.post("/api/invites/revoke", json=body)
+        assert r.status_code == 200 and state["inner"].status_code == 409
+        assert len(chain.pays) == 1 and chain.balances[ESCROW] == 0
+
+    def test_revoke_and_redeem_in_flight_pay_once(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        inv = issue(c, amount="100")
+        body = _signed_revoke(inv["code_hash"])
+        state = _interleave(monkeypatch, chain, lambda: c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE}))
+        r = c.post("/api/invites/revoke", json=body)
+        assert r.status_code == 200 and state["inner"].status_code == 409
+        assert len(chain.pays) == 1 and chain.balances[ESCROW] == 0
+        assert chain.balances.get(NEWBIE, 0) == 0
+
+    def test_redeem_and_revoke_in_flight_pay_once(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        inv = issue(c, amount="100")
+        body = _signed_revoke(inv["code_hash"])
+        state = _interleave(monkeypatch, chain, lambda: c.post("/api/invites/revoke", json=body))
+        r = c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE})
+        assert r.status_code == 200 and state["inner"].status_code == 409
+        assert chain.pays == [(NEWBIE, 100 * 10 ** 18)] and chain.balances[ESCROW] == 0
+
+    def test_expiry_refund_from_two_requests_pays_once(self, chain, db_and_client, monkeypatch):
+        S, c = db_and_client
+        inv = issue(c, amount="100", days=1)
+        with S() as db:
+            db.execute(text("UPDATE invite_code SET expires_at = '2020-01-01T00:00:00+00:00'")); db.commit()
+        sponsor = sponsor_account().address
+        state = _interleave(monkeypatch, chain, lambda: c.get("/api/invites", params={"sponsor": sponsor}))
+        r = c.get("/api/invites", params={"sponsor": sponsor})
+        assert r.status_code == 200 and state["inner"].status_code == 200
+        assert len(chain.pays) == 1 and chain.balances[ESCROW] == 0
+        with S() as db:
+            row = db.execute(text("SELECT status, refund_tx FROM invite_code WHERE code_hash = :h"), {"h": inv["code_hash"]}).first()
+        assert row[0] == "expired" and row[1]
+
+    def test_expiry_and_revoke_in_flight_pay_once(self, chain, db_and_client, monkeypatch):
+        S, c = db_and_client
+        inv = issue(c, amount="100", days=1)
+        body = _signed_revoke(inv["code_hash"])
+        with S() as db:
+            db.execute(text("UPDATE invite_code SET expires_at = '2020-01-01T00:00:00+00:00'")); db.commit()
+        state = _interleave(monkeypatch, chain, lambda: c.post("/api/invites/revoke", json=body))
+        r = c.get("/api/invites", params={"sponsor": sponsor_account().address})
+        assert r.status_code == 200 and state["inner"].status_code == 409
+        assert len(chain.pays) == 1 and chain.balances[ESCROW] == 0
+
+    def test_the_same_signed_revoke_cannot_be_replayed(self, chain, db_and_client):
+        _, c = db_and_client
+        inv = issue(c, amount="5")
+        body = _signed_revoke(inv["code_hash"])
+        assert c.post("/api/invites/revoke", json=body).status_code == 200
+        for _ in range(3):
+            assert c.post("/api/invites/revoke", json=body).status_code == 409
+        assert len(chain.pays) == 1
+
+
+class TestPayoutOutcome:
+    def test_a_payout_that_moved_nothing_reopens_the_invitation(self, chain, db_and_client):
+        S, c = db_and_client
+        inv = issue(c, amount="5")
+        chain.fail_pay = True
+        assert c.post("/api/invites/revoke", json=_signed_revoke(inv["code_hash"])).status_code == 502
+        assert c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE}).status_code == 502
+        with S() as db:
+            row = db.execute(text("SELECT status, closed_at, redeemed_by, refund_tx, redeem_tx FROM invite_code")).first()
+        assert tuple(row) == ("open", None, None, None, None)
+        chain.fail_pay = False
+        assert c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE}).status_code == 200
+        assert len(chain.pays) == 1
+
+    def test_a_sent_but_unconfirmed_refund_keeps_the_invitation_closed(self, chain, db_and_client, monkeypatch):
+        S, c = db_and_client
+        inv = issue(c, amount="5")
+        def unconfirmed(to, amount):
+            raise invites.PayoutUnconfirmed("0x" + "ab" * 32)
+        monkeypatch.setattr(invites, "escrow_pay", unconfirmed)
+        r = c.post("/api/invites/revoke", json=_signed_revoke(inv["code_hash"]))
+        assert r.status_code == 200 and r.json()["pending"] is True and r.json()["refund_tx"] == "0x" + "ab" * 32
+        with S() as db:
+            row = db.execute(text("SELECT status, refund_tx FROM invite_code")).first()
+        assert tuple(row) == ("revoked", "0x" + "ab" * 32)
+        monkeypatch.setattr(invites, "escrow_pay", chain.escrow_pay)
+        assert c.post("/api/invites/revoke", json=_signed_revoke(inv["code_hash"])).status_code == 409
+        assert c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE}).status_code == 409
+        assert chain.pays == []
+
+    def test_a_sent_but_unconfirmed_payout_keeps_the_code_redeemed(self, chain, db_and_client, monkeypatch):
+        S, c = db_and_client
+        inv = issue(c, amount="5")
+        def unconfirmed(to, amount):
+            raise invites.PayoutUnconfirmed("0x" + "cd" * 32)
+        monkeypatch.setattr(invites, "escrow_pay", unconfirmed)
+        r = c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE})
+        assert r.status_code == 200 and r.json()["pending"] is True
+        with S() as db:
+            row = db.execute(text("SELECT status, redeemed_by, redeem_tx FROM invite_code")).first()
+        assert tuple(row) == ("redeemed", NEWBIE, "0x" + "cd" * 32)
+        monkeypatch.setattr(invites, "escrow_pay", chain.escrow_pay)
+        assert c.post("/api/invites/redeem", json={"code": inv["code"], "address": NEWBIE}).status_code == 409
+        assert c.post("/api/invites/revoke", json=_signed_revoke(inv["code_hash"])).status_code == 409
+        assert chain.pays == []
+
+    def test_source_pays_only_after_a_claim(self):
+        src = (ROOT / "invites.py").read_text(encoding="utf-8")
+        assert "def _close(" not in src                                   # the pay-then-close helper is gone
+        assert src.count("escrow_pay(") == 3                              # its definition, the redemption, and _refund
+        i = src.index("def _refund("); body = src[i:src.index("def expire_due(")]
+        assert body.index("_claim(db, h, status)") < body.index("escrow_pay(")
+        j = src.index("def invites_redeem("); red = src[j:src.index("def invites_revoke(")]
+        assert red.index("AND status = 'open'") < red.index("escrow_pay(")
