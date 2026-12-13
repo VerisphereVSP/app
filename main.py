@@ -187,6 +187,34 @@ class PublicCORSMiddleware(_PubBHM):
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(PublicCORSMiddleware)  # outermost: wraps rate-limit 429s too
 
+
+# patch_validation_finite: a request body may carry NaN or Infinity (Python's JSON reader accepts them). When such a
+# body failed validation, the default handler tried to echo the value back, could not encode it, and the client got
+# a 500. The refusal is the same 422 as any other, with non-finite numbers written as text.
+from fastapi.exceptions import RequestValidationError as _RVE
+from fastapi.responses import JSONResponse as _JSONResponse
+from fastapi.encoders import jsonable_encoder as _jsonable
+
+
+def finite_json(v):
+    import math as _m
+    if isinstance(v, float) and not _m.isfinite(v):
+        return str(v)
+    if isinstance(v, dict):
+        return {k: finite_json(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [finite_json(x) for x in v]
+    return v
+
+
+@app.exception_handler(_RVE)
+async def _validation_error(request: Request, exc: _RVE):
+    try:
+        detail = finite_json(_jsonable(exc.errors()))
+    except Exception:
+        detail = [{"type": e.get("type"), "loc": list(e.get("loc") or []), "msg": e.get("msg")} for e in exc.errors()]
+    return _JSONResponse(status_code=422, content={"detail": detail})
+
 app.include_router(relay_router)
 app.include_router(notifications_router)
 app.include_router(supersedes_router)

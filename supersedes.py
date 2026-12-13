@@ -17,6 +17,10 @@ from db import get_db
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+import time
+INDEX_WAIT_TRIES = 4      # patch_supersede_checked: up to ~6 s for a just-created claim to be indexed
+INDEX_WAIT_SEC = 1.5
+
 
 class SupersedeRequest(BaseModel):
     old_post_id: int
@@ -96,6 +100,21 @@ def create_supersede(req: SupersedeRequest, db: Session = Depends(get_db)):
     """Record a supersede relationship between two claims."""
     if req.old_post_id == req.new_post_id:
         raise HTTPException(400, "Cannot supersede self")
+    # patch_supersede_checked: the request is unsigned, so nothing in it is taken on trust. Both posts must be claims
+    # the indexer has seen, and the replacement must have been created — on chain — by the address named.
+    from chain.chain_db import get_post_info
+    old = get_post_info(db, req.old_post_id)
+    new = get_post_info(db, req.new_post_id)
+    # the app calls this right after creating the new claim; give the indexer a moment to have seen it
+    for _ in range(INDEX_WAIT_TRIES):
+        if new:
+            break
+        time.sleep(INDEX_WAIT_SEC)
+        new = get_post_info(db, req.new_post_id)
+    if not old or not new or old.get("content_type", 0) != 0 or new.get("content_type", 0) != 0:
+        raise HTTPException(404, "Both posts must be claims on chain")
+    if (new.get("creator") or "").lower() != (req.created_by or "").lower():
+        raise HTTPException(403, "created_by must be the creator of the new claim")
     sid = record_supersede(db, req.old_post_id, req.new_post_id, req.created_by)
     return {"supersede_id": sid, "ok": sid is not None}
 
@@ -111,6 +130,9 @@ def respond_to_supersede(req: ResponseRequest, db: Session = Depends(get_db)):
     """Accept or reject a supersede notification."""
     if req.response not in ("accept", "reject"):
         raise HTTPException(400, "Response must be 'accept' or 'reject'")
+    # patch_supersede_checked: this endpoint took the caller's word for which wallet was answering, so anyone could
+    # answer for anyone. No screen uses it; it stays closed until it carries a wallet signature.
+    raise HTTPException(410, "Responding to a replacement notice is not available")
 
     # Get the user address from the supersede's staker
     # (We trust the frontend to send the right address since wallet is connected)
