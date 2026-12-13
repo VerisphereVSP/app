@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from fee_calculator import FeeQuoteRejected, relay_charge  # noqa: E402
+from fee_calculator import FeeQuoteRejected, QuoteBook, relay_charge  # noqa: E402
 
 F = 1.5  # RELAY_FEE_QUOTE_STALE_FACTOR
 
@@ -30,12 +30,18 @@ class TestCharge:
         assert relay_charge(1.2, 0.0, 2.0, False, F) == (1.2, 1.2)
 
     def test_fee_rose_within_tolerance_user_pays_what_was_displayed(self):
-        total, charge = relay_charge(2.0, 0.0, 1.5, False, F)
+        # patch_relay_quote_book: the tolerance is for a quote the relay issued itself
+        total, charge = relay_charge(2.0, 0.0, 1.5, False, F, quote_is_ours=True)
         assert (total, charge) == (1.5, 1.5)
 
-    def test_fee_rose_beyond_tolerance_is_refused(self):
+    def test_fee_rose_and_the_quote_is_not_ours_is_refused(self):
         with pytest.raises(FeeQuoteRejected, match="fee quote expired"):
-            relay_charge(2.0, 0.0, 1.3, False, F)
+            relay_charge(2.0, 0.0, 1.5, False, F)
+
+    def test_fee_rose_beyond_tolerance_is_refused(self):
+        for ours in (False, True):
+            with pytest.raises(FeeQuoteRejected, match="fee quote expired"):
+                relay_charge(2.0, 0.0, 1.3, False, F, quote_is_ours=ours)
 
     def test_zero_quote_against_a_real_fee_is_refused(self):
         with pytest.raises(FeeQuoteRejected, match="fee quote expired"):
@@ -78,6 +84,89 @@ class TestCharge:
                     assert total <= shown + 1e-12                        # never more than displayed
 
 
+class TestDiscountClosed:
+    """patch_relay_quote_book (VS-C2, second part): displaying recomputed / stale_factor used to be accepted, so any
+    client could pay about two thirds. A number the relay did not issue now earns no tolerance."""
+
+    @pytest.mark.parametrize("recomputed", [0.37, 2.0, 5.0])
+    def test_understated_quote_the_relay_never_issued_is_refused(self, recomputed):
+        for shown in (recomputed / 1.5, recomputed * 0.7, recomputed * 0.99, recomputed - 0.0001):
+            with pytest.raises(FeeQuoteRejected, match="fee quote expired"):
+                relay_charge(recomputed, 0.0, shown, False, F)
+
+    def test_without_an_issued_quote_the_user_pays_the_recomputed_fee_up_to_displayed(self):
+        assert relay_charge(2.0, 0.0, 2.0, False, F) == (2.0, 2.0)
+        assert relay_charge(2.0, 0.0, 3.0, False, F) == (2.0, 2.0)          # overstating gains nothing
+        assert relay_charge(2.0, 0.0, None, False, F) == (2.0, 2.0)         # no displayed total: recomputed
+
+    def test_end_to_end_with_the_book(self):
+        book = QuoteBook(ttl_sec=300)
+        A, B, TO, CD = "0xAAaa", "0xbbBB", "0xStakeEngine", "0xABCDEF01"
+        book.remember(A, TO, CD, 2.0, now=1000)
+        ours = lambda sender, shown, now=1010: book.issued(sender, TO, CD, shown, now=now)
+        # honest: displays what it was quoted; the fee rose 30% meanwhile -> pays the quote
+        assert relay_charge(2.6, 0.0, 2.0, False, F, quote_is_ours=ours(A, 2.0)) == (2.0, 2.0)
+        # liar: was quoted 2.0, displays 1.3334 -> not a number the relay issued -> refused, not discounted
+        assert ours(A, 2.0 / 1.5) is False
+        with pytest.raises(FeeQuoteRejected):
+            relay_charge(2.0, 0.0, 2.0 / 1.5, False, F, quote_is_ours=ours(A, 2.0 / 1.5))
+        # someone else's quote does not vouch for this sender
+        assert ours(B, 2.0) is False
+        # past the time limit the quote no longer earns the tolerance
+        assert ours(A, 2.0, now=1000 + 301) is False
+        with pytest.raises(FeeQuoteRejected):
+            relay_charge(2.6, 0.0, 2.0, False, F, quote_is_ours=ours(A, 2.0, now=1000 + 301))
+
+
+class TestQuoteBook:
+    def test_matches_exact_total_sender_target_and_call(self):
+        b = QuoteBook(ttl_sec=300)
+        b.remember("0xAbC", "0xT", "0xDEADbeef", 1.234567, now=0)
+        assert b.issued("0xabc", "0xt", "deadBEEF", 1.234567, now=10)       # case and 0x prefix do not matter
+        assert b.issued("0xabc", "0xt", "0xdeadbeef", json_round_trip(1.234567), now=10)
+        assert not b.issued("0xabc", "0xt", "0xdeadbeef", 1.234566, now=10)
+        assert not b.issued("0xabc", "0xOTHER", "0xdeadbeef", 1.234567, now=10)
+        assert not b.issued("0xabc", "0xt", "0xdeadbeee", 1.234567, now=10)
+        assert not b.issued("0xother", "0xt", "0xdeadbeef", 1.234567, now=10)
+
+    def test_a_quote_issued_to_no_named_sender_counts_for_anyone_but_only_at_that_total(self):
+        b = QuoteBook(ttl_sec=300)
+        b.remember(None, "0xT", "0x01", 3.0, now=0)
+        assert b.issued("0xabc", "0xT", "0x01", 3.0, now=5)
+        assert not b.issued("0xabc", "0xT", "0x01", 2.0, now=5)
+
+    def test_keeps_recent_requotes_and_forgets_after_the_time_limit(self):
+        b = QuoteBook(ttl_sec=100)
+        b.remember("a", "t", "01", 1.0, now=0)
+        b.remember("a", "t", "01", 1.1, now=50)
+        assert b.issued("a", "t", "01", 1.0, now=60) and b.issued("a", "t", "01", 1.1, now=60)
+        assert not b.issued("a", "t", "01", 1.0, now=101) and b.issued("a", "t", "01", 1.1, now=101)
+        assert not b.issued("a", "t", "01", 1.1, now=151)
+
+    def test_is_bounded(self):
+        b = QuoteBook(ttl_sec=300, max_entries=10)
+        for i in range(50):
+            b.remember("a", "t", "%02x" % i, 1.0, now=i)
+        assert len(b._d) == 10 and b.issued("a", "t", "31", 1.0, now=60) and not b.issued("a", "t", "00", 1.0, now=60)
+        for i in range(30):
+            b.remember("a", "t", "ff", 1.0 + i, now=100 + i)
+        assert len(b._d["a", "t", QuoteBook._key("a", "t", "ff")[2]]) == QuoteBook.PER_KEY
+
+    def test_ignores_garbage(self):
+        b = QuoteBook()
+        for bad in (None, "x", float("nan"), float("inf"), -1.0):
+            b.remember("a", "t", "01", bad, now=0)
+        assert len(b._d) == 0
+        b.remember("a", "t", "01", 2.0, now=0)
+        for bad in (None, "x", float("nan"), -2.0):
+            assert b.issued("a", "t", "01", bad, now=1) is False
+
+
+def json_round_trip(x):
+    import json
+    return json.loads(json.dumps(x))
+
+
 class TestWiring:
     SRC = (ROOT / "relay.py").read_text(encoding="utf-8")
 
@@ -113,6 +202,9 @@ class TestWiring:
         assert "float(displayed) >= 0" not in self.SRC                   # the clause that let a negative quote through
         assert "min(fee_total_vsp, float(displayed))" not in self.SRC
         assert self.SRC.count("relay_charge(quote[\"fee_total_vsp\"], onchain_fee_vsp, body.fee_quote_vsp,") == 1
+        # patch_relay_quote_book: the estimate records what it quoted; the submission asks whether the quote is ours
+        assert self.SRC.count('_quote_book.remember(from_, to, calldata_hex, q["fee_total_vsp"])') == 1
+        assert self.SRC.count("quote_is_ours=_quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp))") == 1
         assert "except FeeQuoteRejected as fq_err:" in self.SRC and "raise HTTPException(400, str(fq_err))" in self.SRC
         # nothing else in the module assigns the charge
         tree = ast.parse(self.SRC)

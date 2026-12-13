@@ -19,6 +19,11 @@ from config import FORWARDER_ADDRESS, POST_REGISTRY_ADDRESS
 from db import get_db
 from relay_wallet import w3, account as _relay_account, sign_and_send, TxRevertedError  # patch_bundle10_relay_key_separation
 from fee_calculator import is_fee_exempt, quote_relay_fee, FeeOracleUnavailable, billed_gas as _billed_gas  # patch_relay_gas_fee / _4
+from fee_calculator import QuoteBook  # patch_relay_quote_book
+from config import RELAY_FEE_QUOTE_TTL_SEC  # patch_relay_quote_book
+
+# patch_relay_quote_book: the quotes this relay issued, so a submission is held to them and not to the client's word
+_quote_book = QuoteBook(ttl_sec=RELAY_FEE_QUOTE_TTL_SEC)
 from config import VSP_ADDRESS  # patch_bundle10_relay_key_separation: dropped unused MM fee-wallet alias
 from moderation import check_content
 from rate_limit import relay_rate_limit
@@ -584,6 +589,7 @@ async def estimate_fee(to: str, calldata: str, from_: str | None = Query(None, a
               "gas_estimated": estimated, "gas_suggest": gas_suggest, "outer_limit": outer_limit})
     # back-compat keys the old client read
     q["fee_wei"] = str(int(round(q["fee_total_vsp"] * 1e18)))
+    _quote_book.remember(from_, to, calldata_hex, q["fee_total_vsp"])  # patch_relay_quote_book
     return q
 
 # ── /api/relay/async (Bundle 4a) ────────────────────────────────────
@@ -778,8 +784,10 @@ def _relay_async_sync(body: RelayRequest, db: Session):
         # total caps it, a negative or non-finite one is refused, and neither figure can go below zero.
         from fee_calculator import FeeQuoteRejected, relay_charge
         try:
+            # patch_relay_quote_book: the stale-factor tolerance applies only to a quote this relay issued itself
             fee_total_vsp, fee_charge_vsp = relay_charge(quote["fee_total_vsp"], onchain_fee_vsp, body.fee_quote_vsp,
-                                                         _is_exempt, RELAY_FEE_QUOTE_STALE_FACTOR)
+                                                         _is_exempt, RELAY_FEE_QUOTE_STALE_FACTOR,
+                                                         quote_is_ours=_quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp))
         except FeeQuoteRejected as fq_err:
             raise HTTPException(400, str(fq_err))
         fee_charge_wei = int(round(fee_charge_vsp * 1e18))
