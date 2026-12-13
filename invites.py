@@ -56,6 +56,8 @@ INVITE_MAX_DAYS = int(os.getenv("INVITE_MAX_DAYS", "365"))
 INVITE_MAX_OUTSTANDING = int(os.getenv("INVITE_MAX_OUTSTANDING", "100"))
 # patch_invites_4 — Lavey 10-30: wallets that already hold VSP may accept invitations; this knob closes that at any time
 INVITE_NEWCOMERS_ONLY = os.getenv("INVITE_NEWCOMERS_ONLY", "0").strip().lower() in ("1", "true", "yes", "on")
+# patch_invite_metered: how many invitations one sponsor may issue in an hour (each costs the relay gas, and no fee)
+INVITE_MAX_PER_HOUR = int(os.getenv("INVITE_MAX_PER_HOUR", "6"))
 REVOKE_SIGNATURE_WINDOW_SEC = 600
 
 _ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # Crockford-like: no 0/O/1/I, 32 symbols → 5 bits each
@@ -96,6 +98,35 @@ _ERC20_ABI = [
 ]
 
 
+# patch_invite_metered: an invitation costs the relay gas three times over (the permit, the pull into escrow, and the
+# payout or refund) and charges no fee. Issuing therefore answers to the same two switches as the relay itself — the
+# operator's pause and the hourly spend breaker — and every escrow transaction is counted in that breaker. Redeeming and
+# revoking are NOT gated: they return people's own VSP, and neither can start a new cycle.
+
+def _record_spend(receipt, tx) -> None:
+    try:
+        from rate_limit import record_relay_spend
+        price = int(receipt.get("effectiveGasPrice", 0) or tx.get("gasPrice", 0) or tx.get("maxFeePerGas", 0) or 0)
+        record_relay_spend(int(receipt["gasUsed"]) * price)
+    except Exception:
+        logger.debug("invites: spend accounting skipped", exc_info=True)
+
+
+def relay_gate() -> None:
+    """Raises 503 while the relay is paused or over its hourly spend budget. Replaced in tests."""
+    from relay_pause import refuse_if_paused
+    from rate_limit import check_relay_spend_budget
+    refuse_if_paused()
+    if not check_relay_spend_budget():
+        raise HTTPException(503, "Invitations are paused for the moment — the relay's hourly spend budget is used up. Try again later.")
+
+
+def issued_last_hour(db: Session, sponsor: str) -> int:
+    since = _now() - timedelta(hours=1)
+    return int(db.execute(sql_text("SELECT COUNT(*) FROM invite_code WHERE sponsor = :s AND created_at >= :t"),
+                          {"s": sponsor.lower(), "t": since}).scalar() or 0)
+
+
 def escrow_address() -> str:
     from relay_wallet import account
     return account.address
@@ -123,6 +154,7 @@ def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
         .build_transaction({"from": account.address, "gas": 120_000})
     tx_hash = sign_and_send(tx)
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+    _record_spend(receipt, tx)  # patch_invite_metered
     if receipt.status == 0:
         raise HTTPException(502, "Escrow transfer reverted on-chain")
     return tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
@@ -156,6 +188,7 @@ def escrow_pay(to: str, amount_wei: int) -> str:
         receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
     except Exception:
         raise PayoutUnconfirmed(h)
+    _record_spend(receipt, tx)  # patch_invite_metered
     if receipt.status == 0:
         raise HTTPException(502, "Escrow payout reverted on-chain")
     return h
@@ -355,6 +388,11 @@ def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "Permit owner must be an address")
     if open_count(db, sponsor) >= INVITE_MAX_OUTSTANDING:
         raise HTTPException(429, f"You already have {INVITE_MAX_OUTSTANDING} open invitations; revoke or wait for some to be redeemed")
+    # patch_invite_metered: issuing spends relay gas and pays no fee — it stops when the relay is paused or over budget,
+    # and one sponsor gets a few an hour
+    relay_gate()
+    if INVITE_MAX_PER_HOUR > 0 and issued_last_hour(db, sponsor) >= INVITE_MAX_PER_HOUR:
+        raise HTTPException(429, f"You can issue {INVITE_MAX_PER_HOUR} invitations an hour; try again later")
     amount_wei = int(amount * WEI)
     # patch_invite_balance: say it before any gas is spent. Without this, a sponsor short of VSP got a permit executed
     # (relay gas) and a transferFrom that reverted on chain (relay gas again), a 60 s wait, and a 502 the browser had

@@ -55,6 +55,36 @@ _FEE_COLLECTOR_ABI = [{
     "inputs": [], "name": "paused", "outputs": [{"type": "bool"}], "stateMutability": "view", "type": "function",
 }]
 
+# patch_fee_collect_once: a fee is collected at most once per action. The collection is sent first and the row marked
+# afterwards, so a send whose confirmation was never seen (connection lost after broadcast, worker restarted) left the
+# row pending and the next pass collected again. FeeCollector.collect emits FeeCollected(user, amount, ref, collector)
+# with ref = the relayed action's hash; before collecting, the chain is asked whether that event already exists.
+FEE_COLLECTED_TOPIC = "0x" + Web3.keccak(text="FeeCollected(address,uint256,bytes32,address)").hex().removeprefix("0x")
+COLLECTED_LOOKBACK_BLOCKS = int(os.getenv("RELAY_FEE_COLLECTED_LOOKBACK_BLOCKS", "2000"))  # public RPCs cap log ranges near 2048
+
+
+def find_collected(user: str, tx_hash: str, wallet=None) -> str | None:
+    """The hash of the transaction that already collected the fee for this action, if one is on chain within the
+    lookback; None if there is none. Raises if the chain cannot be asked. Only the FeeCollector route leaves such a
+    record — with no FeeCollector configured this returns None."""
+    from config import FEE_COLLECTOR_ADDRESS
+    if not FEE_COLLECTOR_ADDRESS or not tx_hash:
+        return None
+    w3 = (wallet or _wallet())[0]
+    head = int(w3.eth.block_number)
+    logs = w3.eth.get_logs({
+        "address": Web3.to_checksum_address(FEE_COLLECTOR_ADDRESS),
+        "fromBlock": max(0, head - COLLECTED_LOOKBACK_BLOCKS), "toBlock": head,
+        "topics": [FEE_COLLECTED_TOPIC,
+                   "0x" + Web3.to_checksum_address(user)[2:].lower().rjust(64, "0"),
+                   "0x" + _ref_bytes32(tx_hash).hex()],
+    })
+    if not logs:
+        return None
+    h = logs[0]["transactionHash"]
+    h = h if isinstance(h, str) else h.hex()
+    return h if h.startswith("0x") else "0x" + h
+
 
 def collect_route(fee_collector: str, allowance_contract: int, allowance_legacy: int, amount_wei: int) -> str:
     """Pure: which path collects this fee. 'contract' when the FeeCollector is deployed and the user's allowance
@@ -122,9 +152,10 @@ def _send_collect(user: str, amount_wei: int, treasury: str, token: str, wallet=
     return sign_and_send(tx)
 
 
-def collect_due_fees(db, *, send=None, limit: int = BATCH) -> dict:
-    """One pass. `send` is injectable for tests: send(user, amount_wei) -> tx hash.
-    Returns counts {waived, collected, failed, retried}."""
+def collect_due_fees(db, *, send=None, find=None, limit: int = BATCH) -> dict:
+    """One pass. `send` is injectable for tests: send(user, amount_wei) -> tx hash; so is `find`:
+    find(user, action_tx_hash) -> the hash of an existing collection, or None.
+    Returns counts {waived, collected, failed, retried} (+ "found": collections that were already on chain)."""
     from config import RELAY_FEE_ENABLED, TREASURY_ADDRESS, VSP_TOKEN_ADDRESS
     out = {"waived": 0, "collected": 0, "failed": 0, "retried": 0}
     try:
@@ -141,6 +172,29 @@ def collect_due_fees(db, *, send=None, limit: int = BATCH) -> dict:
     wallet = None
     for row in rows:
         amount_wei = int(round(float(row.fee_charge_vsp) * 1e18))
+        # patch_fee_collect_once: never collect what the chain says was already collected
+        action_hash = getattr(row, "tx_hash", "") or ""
+        try:
+            if find is not None:
+                prior = find(row.user_address, action_hash)
+            elif send is None:
+                wallet = wallet or _wallet()
+                prior = find_collected(row.user_address, action_hash, wallet)
+            else:
+                prior = None
+        except Exception as e:
+            if int(row.fee_attempts or 0) > 0:
+                # a retry whose earlier send may have landed: without the chain's answer, do not send again
+                logger.warning("fee_collector: cannot check for an earlier collection of tx_log %d (%s) — skipped this pass", row.id, e)
+                out["retried"] += 1
+                continue
+            prior = None
+        if prior:
+            mark_fee_collected(db, row.id, prior, float(row.fee_charge_vsp))
+            db.commit()
+            out["found"] = out.get("found", 0) + 1
+            logger.warning("fee already collected on chain: tx_log %d user=%s tx=%s — marked, not sent again", row.id, row.user_address[:10], prior)
+            continue
         try:
             if send is not None:
                 fee_tx = send(row.user_address, amount_wei)

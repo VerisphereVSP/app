@@ -24,6 +24,27 @@ from config import RELAY_FEE_QUOTE_TTL_SEC  # patch_relay_quote_book
 
 # patch_relay_quote_book: the quotes this relay issued, so a submission is held to them and not to the client's word
 _quote_book = QuoteBook(ttl_sec=RELAY_FEE_QUOTE_TTL_SEC)
+
+# patch_relay_one_in_flight: one request per sender at a time. The same signed request sent several times at once
+# passed verification each time (the nonce is only spent on chain), and every copy but one reverted at the relay's
+# expense. A wallet signs its actions one after another, so a second request while one is in flight is refused.
+import threading as _threading
+_in_flight: set[str] = set()
+_in_flight_lock = _threading.Lock()
+
+
+def _enter_flight(sender: str) -> bool:
+    k = (sender or "").lower()
+    with _in_flight_lock:
+        if k in _in_flight:
+            return False
+        _in_flight.add(k)
+        return True
+
+
+def _leave_flight(sender: str) -> None:
+    with _in_flight_lock:
+        _in_flight.discard((sender or "").lower())
 from config import VSP_ADDRESS  # patch_bundle10_relay_key_separation: dropped unused MM fee-wallet alias
 from moderation import check_content
 from rate_limit import relay_rate_limit
@@ -616,7 +637,13 @@ async def relay_async(body: RelayRequest, request: Request, db: Session = Depend
     _reject_value_and_unknown_target(body)  # F-1
     """Async relay: submit tx, record tx_log row, return immediately."""
     import asyncio
-    return await asyncio.to_thread(_relay_async_sync, body, db)
+    sender = body.request.from_
+    if not _enter_flight(sender):  # patch_relay_one_in_flight
+        raise HTTPException(429, "A request from this wallet is still being sent. Wait for it to finish, then try again.")
+    try:
+        return await asyncio.to_thread(_relay_async_sync, body, db)
+    finally:
+        _leave_flight(sender)
 
 
 def _relay_async_sync(body: RelayRequest, db: Session):
