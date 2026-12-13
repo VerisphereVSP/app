@@ -128,7 +128,8 @@ def charge_rule(recomputed: float, displayed, onchain: float, stale_factor=1.5, 
     the relay collects. patch_relay_fee_quote_floor: this used to be a copy of the handler's lines kept in the test,
     which is how the two drifted apart (the copy never had the clause that let a negative quote through)."""
     from fee_calculator import relay_charge
-    return relay_charge(recomputed, onchain, displayed, exempt, stale_factor)
+    # patch_relay_quote_book: these cases describe a client that displays the quote the relay issued
+    return relay_charge(recomputed, onchain, displayed, exempt, stale_factor, quote_is_ours=True)
 
 
 class TestSubmissionRule:

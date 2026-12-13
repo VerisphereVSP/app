@@ -258,9 +258,20 @@ class FeeQuoteRejected(ValueError):
     """The displayed quote cannot be honoured; the message is fit to show the user."""
 
 
-def relay_charge(recomputed_vsp: float, onchain_fee_vsp: float, displayed_vsp, exempt: bool, stale_factor: float):
+def relay_charge(recomputed_vsp: float, onchain_fee_vsp: float, displayed_vsp, exempt: bool, stale_factor: float,
+                 quote_is_ours: bool = False):
     """Returns (fee_total_vsp, fee_charge_vsp): the total the user pays and the part the relay collects itself
-    (total minus the Forwarder's own on-chain fee). Raises FeeQuoteRejected for a quote that cannot be honoured."""
+    (total minus the Forwarder's own on-chain fee). Raises FeeQuoteRejected for a quote that cannot be honoured.
+    The user never pays more than the displayed total, and never more than the recomputed fee.
+
+    patch_relay_quote_book: the displayed total is client-supplied and unsigned, so it earns the stale-factor
+    tolerance only when the RELAY ITSELF issued exactly that quote for this sender and call a moment ago
+    (quote_is_ours, from QuoteBook.issued):
+      - ours: the user pays min(recomputed, displayed); refused if the fee has outgrown it by more than the factor.
+      - not ours (never asked, expired, restart, or a number the relay did not give): the user pays the recomputed
+        fee if it is no more than displayed, and is refused otherwise — "refresh and retry" fetches a quote the relay
+        will stand by.
+    Before this, any client could display recomputed / stale_factor and pay about two thirds (report VS-C2)."""
     import math
     total = float(recomputed_vsp)
     if exempt:
@@ -272,9 +283,66 @@ def relay_charge(recomputed_vsp: float, onchain_fee_vsp: float, displayed_vsp, e
             raise FeeQuoteRejected("fee quote is not a number — refresh and retry")
         if not math.isfinite(shown) or shown < 0:
             raise FeeQuoteRejected("fee quote must be zero or more — refresh and retry")
-        if total > shown * float(stale_factor):
+        tolerance = max(1.0, float(stale_factor)) if quote_is_ours else 1.0
+        if total > shown * tolerance * (1 + 1e-9):
             raise FeeQuoteRejected(f"fee quote expired: now {total:.4f} VSP, displayed {shown:.4f} — refresh and retry")
         total = min(total, shown)
     total = max(0.0, total)
     charge = max(0.0, round(total - float(onchain_fee_vsp), 6))
     return total, charge
+
+
+class QuoteBook:
+    """patch_relay_quote_book: the quotes this process issued, kept for a short time, so a submission can be checked
+    against what the relay actually quoted — not against what the client says it displayed. In memory: the API is one
+    process; after a restart, or past the time limit, no quote is "ours" and relay_charge applies its strict rule.
+    Keyed by (sender or "", target, hash of the calldata), a few recent quotes per key; bounded, oldest keys dropped."""
+
+    PER_KEY = 8
+
+    def __init__(self, ttl_sec: float = 300.0, max_entries: int = 5000):
+        import threading
+        from collections import OrderedDict
+        self.ttl = float(ttl_sec); self.max = int(max_entries)
+        self._d = OrderedDict(); self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(sender, to, calldata_hex):
+        import hashlib
+        cd = (calldata_hex or "").lower().removeprefix("0x")
+        return ((sender or "").lower(), (to or "").lower(), hashlib.sha256(cd.encode()).hexdigest())
+
+    def remember(self, sender, to, calldata_hex, fee_total_vsp, now=None):
+        import math
+        try:
+            fee = float(fee_total_vsp)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(fee) or fee < 0:
+            return
+        now = time() if now is None else float(now)
+        k = self._key(sender, to, calldata_hex)
+        with self._lock:
+            quotes = [q for q in self._d.pop(k, []) if now - q[1] <= self.ttl][-(self.PER_KEY - 1):]
+            quotes.append((fee, now))
+            self._d[k] = quotes
+            while len(self._d) > self.max:
+                self._d.popitem(last=False)
+
+    def issued(self, sender, to, calldata_hex, displayed_vsp, now=None) -> bool:
+        """True when the relay issued exactly this total, to this sender (or to no named sender), for this exact
+        call, within the time limit."""
+        import math
+        try:
+            shown = float(displayed_vsp)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(shown) or shown < 0:
+            return False
+        now = time() if now is None else float(now)
+        with self._lock:
+            for k in (self._key(sender, to, calldata_hex), self._key("", to, calldata_hex)):
+                for fee, ts in self._d.get(k, []):
+                    if now - ts <= self.ttl and math.isclose(fee, shown, rel_tol=1e-9, abs_tol=1e-12):
+                        return True
+        return False

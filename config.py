@@ -302,6 +302,9 @@ RELAY_OUTER_GAS_OVERHEAD = int(os.getenv("RELAY_OUTER_GAS_OVERHEAD", "150000")) 
 RELAY_REQUEST_GAS_MARGIN = float(os.getenv("RELAY_REQUEST_GAS_MARGIN", "1.3"))   # suggested request.gas = inner estimate × this
 RELAY_REQUEST_GAS_MIN = int(os.getenv("RELAY_REQUEST_GAS_MIN", "150000"))         # never suggest less than this
 RELAY_FEE_QUOTE_STALE_FACTOR = float(os.getenv("RELAY_FEE_QUOTE_STALE_FACTOR", "1.5"))  # recomputed > displayed x this -> refuse, refresh
+# patch_relay_quote_book: how long the relay stands by a quote it issued (/api/relay/estimate-fee). The stale factor
+# above applies only against such a quote; a displayed total the relay did not issue recently gets no tolerance.
+RELAY_FEE_QUOTE_TTL_SEC = int(os.getenv("RELAY_FEE_QUOTE_TTL_SEC", "300"))
 RELAY_FEE_PRICE_MAX_AGE_SEC = int(os.getenv("RELAY_FEE_PRICE_MAX_AGE_SEC", "3600"))  # last-good price older than this -> refuse to quote
 # patch_relay_pause: a MANUAL pause for the relay — the automatic spend breaker (rate_limit.py) trips on budget; this
 # one is for the operator. Either knob pauses: RELAY_PAUSED=1 in env (needs an app restart) or the flag file present
