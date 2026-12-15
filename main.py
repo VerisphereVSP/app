@@ -11,6 +11,7 @@ _bundle03_logging.basicConfig(
     stream=_bundle03_sys.stdout,
 )
 
+from text_match import sql_ascii_lower  # patch_ascii_claim_match
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request
@@ -597,7 +598,8 @@ def record_claim_endpoint(req: RecordClaimRequest, db: Session = Depends(get_db)
     try:
         db.execute(sql_text(
             "UPDATE claim SET post_id = :pid "
-            "WHERE LOWER(TRIM(claim_text)) = LOWER(TRIM(:t)) AND post_id IS NULL"
+            "WHERE " + sql_ascii_lower("TRIM(claim_text)", db) + " = " + sql_ascii_lower("TRIM(:t)", db)
+            + " AND post_id IS NULL"  # patch_ascii_claim_match
         ), {"pid": req.post_id, "t": req.text})
         db.commit()
         return {"ok": True, "post_id": req.post_id}
@@ -618,11 +620,13 @@ def check_claim_onchain(text: str, db: Session = Depends(get_db)):
         try:
             db.execute(sql_text(
                 "UPDATE claim SET post_id = :pid "
-                "WHERE LOWER(TRIM(claim_text)) = LOWER(TRIM(:t)) AND post_id IS NULL"
+                "WHERE " + sql_ascii_lower("TRIM(claim_text)", db) + " = " + sql_ascii_lower("TRIM(:t)", db)
+                + " AND post_id IS NULL"
             ), {"pid": post_id, "t": text})
             db.execute(sql_text(
                 "UPDATE article_sentence SET post_id = :pid "
-                "WHERE LOWER(TRIM(text)) = LOWER(TRIM(:t)) AND post_id IS NULL"
+                "WHERE " + sql_ascii_lower("TRIM(text)", db) + " = " + sql_ascii_lower("TRIM(:t)", db)
+                + " AND post_id IS NULL"
             ), {"pid": post_id, "t": text})
             db.commit()
         except Exception as e:

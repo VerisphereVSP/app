@@ -5,6 +5,7 @@ Article storage: topic_article → article_section → article_sentence.
 Every sentence is a stakeable claim. Sentences start off-chain (post_id=NULL)
 and get registered on-chain on first interaction.
 """
+from text_match import ascii_lower, sql_ascii_lower  # patch_ascii_claim_match
 import json
 import logging
 import re
@@ -815,7 +816,8 @@ def apply_new_post(db_or_factory, post_id: int, claim_text: str):
             "FROM article_sentence s "
             "JOIN article_section sec ON s.section_id = sec.section_id "
             "JOIN topic_article ta ON sec.article_id = ta.article_id "
-            "WHERE LOWER(TRIM(s.text)) = LOWER(:t) AND s.post_id IS NULL"
+            "WHERE " + sql_ascii_lower("TRIM(s.text)", db) + " = " + sql_ascii_lower(":t", db)
+            + " AND s.post_id IS NULL"  # patch_ascii_claim_match
         ), {"t": normalized}).fetchall()
         
         if not rows:
@@ -843,7 +845,7 @@ def apply_new_post(db_or_factory, post_id: int, claim_text: str):
                 for section in doc.get("sections", []):
                     for sent in section.get("sentences", []):
                         if (sent.get("post_id") is None
-                            and sent.get("text", "").strip().lower() == normalized.lower()):
+                            and ascii_lower(sent.get("text", "").strip()) == ascii_lower(normalized)):
                             sent["post_id"] = post_id
                             sent["stake_support"] = 0.0
                             sent["stake_challenge"] = 0.0

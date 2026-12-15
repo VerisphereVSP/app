@@ -17,6 +17,15 @@ except Exception:  # pragma: no cover - local runs without web3
 GWEI = 1_000_000_000
 
 
+def _keccak_hex(raw: bytes) -> str:
+    from web3 import Web3
+    return "0x" + Web3.keccak(raw).hex().lower().removeprefix("0x")
+
+
+# patch_tx_outcome_unknown: the signer reports the hash of what it signed (known before the broadcast)
+_SIGNED_HASH = _keccak_hex(b"\x01\x02")
+
+
 class _Signed:
     raw_transaction = b"\x01\x02"
 
@@ -57,7 +66,7 @@ def _signer(w3, **kw):
 def test_fee_ceiling_is_twice_base_plus_floored_priority():
     import tx_signer
     acct, send = _signer(_w3(priority=150))  # Avalanche suggests 150 wei
-    assert send({"from": acct.address, "to": acct.address, "data": "0x"}) == "0x" + "ab" * 32
+    assert send({"from": acct.address, "to": acct.address, "data": "0x"}) == _SIGNED_HASH
     tx = acct.last
     assert tx["type"] == 2
     assert tx["maxPriorityFeePerGas"] == tx_signer.TX_PRIORITY_FLOOR_WEI == 1 * GWEI
@@ -85,11 +94,11 @@ def test_legacy_fallback_also_carries_headroom():
 def test_timeout_returns_for_the_relay_family_and_raises_for_keepers(caplog):
     from tx_signer import TxTimeoutError, TxRevertedError
     acct, send = _signer(_w3(receipt="timeout"))
-    assert send({"from": acct.address}) == "0x" + "ab" * 32  # default: warned return (relay watcher resolves it)
+    assert send({"from": acct.address}) == _SIGNED_HASH  # default: warned return (relay watcher resolves it)
     acct, send = _signer(_w3(receipt="timeout"), on_timeout="raise")
     with pytest.raises(TxTimeoutError) as ei:
         send({"from": acct.address})
-    assert ei.value.tx_hash == "0x" + "ab" * 32 and ei.value.timeout == 120
+    assert ei.value.tx_hash == _SIGNED_HASH and ei.value.timeout == 120
     acct, send = _signer(_w3(receipt="revert"), on_timeout="raise")
     with pytest.raises(TxRevertedError):
         send({"from": acct.address})

@@ -1,5 +1,6 @@
 # app/semantic.py
 from __future__ import annotations
+from text_match import sql_ascii_lower  # patch_ascii_claim_match
 import re
 import unicodedata
 from typing import Any, Dict, List, Literal, Optional
@@ -150,7 +151,8 @@ def find_best_onchain_match(db, sentence_text, exclude_post_ids=None):
     # Strategy 1: exact text match
     row = db.execute(
         text("SELECT claim_id, claim_text, post_id FROM claim "
-             "WHERE post_id IS NOT NULL AND LOWER(TRIM(claim_text)) = LOWER(TRIM(:t)) LIMIT 1"),
+             "WHERE post_id IS NOT NULL AND " + sql_ascii_lower("TRIM(claim_text)", db) + " = "
+             + sql_ascii_lower("TRIM(:t)", db) + " LIMIT 1"),  # patch_ascii_claim_match
         {"t": sentence_text},
     ).fetchone()
     if row and int(row[2]) not in exclude_post_ids:
