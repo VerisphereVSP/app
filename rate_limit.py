@@ -14,6 +14,7 @@ Suitable for single-process deployment. For multi-process, switch to Redis.
 
 import os
 import re
+import threading
 import time
 import logging
 from collections import defaultdict
@@ -259,6 +260,10 @@ ONDEMAND_INDEX_TTL = _int_env("ONDEMAND_INDEX_TTL", 600)          # seconds befo
 ONDEMAND_INDEX_PER_MIN = _int_env("ONDEMAND_INDEX_PER_MIN", 6)    # walks per minute, all callers together
 _ondemand_seen: dict = {}
 _ondemand_recent: list = []
+# One walk at a time. On the dev corpus a single walk takes over a minute (measured 2026-12-16), so a per-minute
+# count alone would still let several run on top of each other. The caller takes this without waiting and, if it
+# is busy, serves what is already indexed; the address is not marked as walked, so it is tried again later.
+ondemand_index_lock = threading.Lock()
 _ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 
 

@@ -85,16 +85,21 @@ def portfolio_fast(address: str, db: Session = Depends(get_db)):
         # patch_ondemand_index_throttle / patch_ondemand_index_budget: backfill at most once per address per TTL,
         # and a bounded number of times per minute for all callers together (rate_limit.ondemand_index_allowed
         # records the attempt, so an empty or RPC-failing address is not re-scanned on every load).
-        from rate_limit import ondemand_index_allowed
-        if ondemand_index_allowed(address):
+        # Only one walk runs at a time (it can take over a minute); a request that finds one running is
+        # answered from what is already indexed.
+        from rate_limit import ondemand_index_allowed, ondemand_index_lock
+        if ondemand_index_lock.acquire(blocking=False):
             try:
-                from chain_indexer import index_post
-                posts = db.execute(sql_text("SELECT post_id FROM chain_post")).fetchall()
-                for row in posts:
-                    index_post(db, row[0], user_addresses=[address])
+                if ondemand_index_allowed(address):
+                    from chain_indexer import index_post
+                    posts = db.execute(sql_text("SELECT post_id FROM chain_post")).fetchall()
+                    for row in posts:
+                        index_post(db, row[0], user_addresses=[address])
             except Exception as e:
                 import logging
                 logging.getLogger(__name__).warning("On-demand user index failed: %s", e)
+            finally:
+                ondemand_index_lock.release()
 
     positions = get_user_positions(db, address)
     # PATCH: filter ghost lots (burned-to-zero positions that still exist in DB)
