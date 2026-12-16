@@ -289,6 +289,63 @@ class TestOndemandIndexBudget:
                     sys.modules[k] = v
         assert len(indexed) == 6 * 50                                      # was 20 * 50
 
+    def test_only_one_walk_runs_at_a_time(self, ondemand):
+        src = _source_of("portfolio_views.py", "portfolio_fast")
+        indexed, inner = [], []
+        ns = {"router": SimpleNamespace(get=lambda *a, **k: (lambda f: f)), "Depends": lambda f: None,
+              "get_db": None, "Session": object, "_truncate": lambda t, n: t, "_ray_to_pct": lambda v: 0.0}
+
+        class Db:
+            def execute(self, stmt, params=None):
+                rows = [(i,) for i in range(3)] if "FROM chain_post" in str(stmt) else []
+                return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: rows)
+
+        def index_post(db, pid, user_addresses=None):
+            indexed.append((user_addresses[0], pid))
+            if pid == 0 and not inner:                       # a second visitor arrives while this walk is running
+                inner.append(ns["portfolio_fast"](_addr(2), Db()))
+
+        saved = {k: sys.modules.get(k) for k in ("chain_indexer", "chain.chain_db")}
+        sys.modules["chain_indexer"] = SimpleNamespace(index_post=index_post)
+        sys.modules["chain.chain_db"] = SimpleNamespace(get_user_positions=lambda db, address: [])
+        try:
+            exec(compile(src, "portfolio_views.py", "exec"), ns)
+            ns["portfolio_fast"](_addr(1), Db())
+            assert inner and {a for a, _ in indexed} == {_addr(1)}        # the second visitor was answered, not walked
+            assert _addr(2) not in rl._ondemand_seen                       # and is not marked as walked
+            assert not rl.ondemand_index_lock.locked()
+            ns["portfolio_fast"](_addr(2), Db())                           # so its walk happens once the first is done
+            assert {a for a, _ in indexed} == {_addr(1), _addr(2)}
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_the_lock_is_released_when_a_walk_fails(self, ondemand):
+        src = _source_of("portfolio_views.py", "portfolio_fast")
+        ns = {"router": SimpleNamespace(get=lambda *a, **k: (lambda f: f)), "Depends": lambda f: None,
+              "get_db": None, "Session": object, "_truncate": lambda t, n: t, "_ray_to_pct": lambda v: 0.0}
+
+        class Db:
+            def execute(self, stmt, params=None):
+                if "FROM chain_post" in str(stmt):
+                    raise RuntimeError("database went away")
+                return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+        saved = sys.modules.get("chain.chain_db")
+        sys.modules["chain.chain_db"] = SimpleNamespace(get_user_positions=lambda db, address: [])
+        try:
+            exec(compile(src, "portfolio_views.py", "exec"), ns)
+            ns["portfolio_fast"](_addr(1), Db())
+        finally:
+            if saved is None:
+                sys.modules.pop("chain.chain_db", None)
+            else:
+                sys.modules["chain.chain_db"] = saved
+        assert not rl.ondemand_index_lock.locked()
+
 
 # ── hidden claim text ────────────────────────────────────────────────────────────────────────────────────────────
 HIDDEN = 'Jane Roe of 12 Elm Street, Springfield is a "fraud" — call 555-0100'
