@@ -2,7 +2,8 @@
 
 A claim's text is on chain and cannot be removed; what the app can do is stop showing it. An admin hides a post
 (``POST /api/admin/claims/{id}/hide``), every public view then renders the placeholder instead of the text, and
-``unhide`` restores it. The set of hidden ids is read from the database and cached for a few seconds so the hot
+``unhide`` restores it. The claim views mask by post id; in addition every response has the hidden texts removed on
+its way out (``install``), so a view that forgets the mask still shows nothing. The set of hidden ids is read from the database and cached for a few seconds so the hot
 ``/api/claims/fast/all`` path does not pay a query per claim.
 
 Reports arrive by e-mail (the frontend's Report link opens a mailto to abuse@ with the post id and text); the
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 HIDDEN_PLACEHOLDER = "[Content hidden — removed by Verisphere]"
 _TTL_S = 5.0
 _cache: tuple[float, frozenset[int]] = (0.0, frozenset())
+_text_cache: tuple[float, tuple[str, ...]] = (0.0, ())
 
 
 def hidden_ids(db: Session, *, force: bool = False) -> frozenset[int]:
@@ -39,8 +41,113 @@ def hidden_ids(db: Session, *, force: bool = False) -> frozenset[int]:
 
 
 def invalidate() -> None:
-    global _cache
+    global _cache, _text_cache
     _cache = (0.0, _cache[1])
+    _text_cache = (0.0, _text_cache[1])
+
+
+def hidden_texts(db: Optional[Session] = None, *, force: bool = False) -> tuple[str, ...]:
+    """The texts of the hidden claims; cached like hidden_ids. Opens its own session when given none."""
+    global _text_cache
+    ts, texts = _text_cache
+    now = time.monotonic()
+    if not force and now - ts < _TTL_S:
+        return texts
+    own = None
+    try:
+        if db is None:
+            from db import get_session_factory
+            own = db = get_session_factory()()
+        rows = db.execute(sql_text("SELECT claim_text FROM chain_claim_text WHERE admin_hidden")).fetchall()
+        texts = tuple(sorted({(r[0] or "").strip() for r in rows} - {""}, key=len, reverse=True))
+    except Exception:
+        texts = texts if ts else ()
+    finally:
+        if own is not None:
+            own.close()
+    _text_cache = (now, texts)
+    return texts
+
+
+# patch_hide_everywhere (reported by Rachman Syarifudin, 2026-12-15): the mask was applied view by view, and only three
+# views did it; the article page, duplicate groups, activity, notifications, the portfolio and the similarity results
+# returned a hidden claim's text as before. A takedown has to hold on every surface, including ones added later, so
+# the text is now also removed from every response on its way out (HiddenTextMiddleware), wherever it came from.
+_MIN_PARTIAL = 12   # shorter texts are only replaced as a whole JSON string, never inside other text
+_PREFIX = 24        # a cut-off copy (a snippet) is recognised by this many leading characters
+_ELLIPSES = ("\u2026".encode(), "\\u2026".encode(), b"...")
+
+
+def _forms(text: str) -> list[tuple[bytes, bytes, bytes]]:
+    """(needle, its first _PREFIX characters, placeholder), once per way the text can be written in a response:
+    JSON as FastAPI writes it, JSON with non-ASCII escaped (the stored article cache), HTML, and as is."""
+    import html
+    import json
+    out, seen = [], set()
+    for enc in (lambda t: json.dumps(t, ensure_ascii=False)[1:-1], lambda t: json.dumps(t)[1:-1], html.escape, str):
+        needle = enc(text).encode("utf-8")
+        if needle not in seen:
+            seen.add(needle)
+            out.append((needle, enc(text[:_PREFIX]).encode("utf-8"), enc(HIDDEN_PLACEHOLDER).encode("utf-8")))
+    return out
+
+
+def _run(body: bytes, pos: int, needle: bytes) -> int:
+    """How many leading bytes of needle stand at body[pos:]."""
+    k = 0
+    while k < len(needle) and pos + k < len(body) and body[pos + k] == needle[k]:
+        k += 1
+    return k
+
+
+def scrub(body: bytes, texts: tuple[str, ...]) -> bytes:
+    """body with every copy of a hidden text replaced by the placeholder: whole, inside longer text, or cut off."""
+    for text in texts:
+        forms = _forms(text)
+        if len(text) < _MIN_PARTIAL:
+            for needle, _prefix, placeholder in forms:
+                body = body.replace(b'"' + needle + b'"', b'"' + placeholder + b'"')
+            continue
+        for needle, _prefix, placeholder in forms:         # whole copies, in every way of writing the text
+            if needle in body:
+                body = body.replace(needle, placeholder)
+        for prefix in {f[1] for f in forms}:               # what is left can only be a copy that was cut off
+            pos = body.find(prefix)
+            while pos != -1:
+                # the way of writing that matches furthest from here is the one this copy was written in
+                length, placeholder = max(((_run(body, pos, f[0]), f[2]) for f in forms), key=lambda m: m[0])
+                end = pos + length
+                for dots in _ELLIPSES:
+                    if body.startswith(dots, end):
+                        end += len(dots)
+                        break
+                body = body[:pos] + placeholder + body[end:]
+                pos = body.find(prefix, pos + len(placeholder))
+    return body
+
+
+_SCRUBBED_TYPES = ("application/json", "text/html", "text/plain")
+
+
+def install(app) -> None:
+    """Register the response scrub on a FastAPI app. Costs nothing while no claim is hidden."""
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import Response
+
+    class HiddenTextMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            response = await call_next(request)
+            if request.url.path.startswith("/api/admin/"):
+                return response      # the operator's own views
+            texts = hidden_texts()
+            if not texts or not response.headers.get("content-type", "").startswith(_SCRUBBED_TYPES):
+                return response
+            body = b"".join([chunk async for chunk in response.body_iterator])
+            headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+            return Response(content=scrub(body, texts), status_code=response.status_code, headers=headers,
+                            background=response.background)
+
+    app.add_middleware(HiddenTextMiddleware)
 
 
 def mask(text: str, post_id: Optional[int], db: Session) -> str:

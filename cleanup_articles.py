@@ -15,6 +15,7 @@ article does not affect any other article. Embedding API calls run
 outside the write transaction, so concurrent worker activity does not
 deadlock with this script.
 """
+from text_match import sql_ascii_lower  # patch_ascii_claim_match
 import argparse
 import logging
 import sys
@@ -79,7 +80,7 @@ def dry_run_one(article_id: int, topic_key: str) -> int:
             "JOIN claim c ON c.post_id = s.post_id "
             "WHERE sec.article_id = :a "
             "  AND s.post_id IS NOT NULL "
-            "  AND LOWER(TRIM(s.text)) = LOWER(TRIM(c.claim_text))"
+            "  AND " + sql_ascii_lower("TRIM(s.text)", db) + " = " + sql_ascii_lower("TRIM(c.claim_text)", db)
         ), {"a": article_id}).fetchall()
         n = 0
         for sentence_id, claim_text in rows:

@@ -153,11 +153,20 @@ def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
     tx = _token().functions.transferFrom(Web3.to_checksum_address(sponsor), account.address, amount_wei) \
         .build_transaction({"from": account.address, "gas": 120_000})
     tx_hash = sign_and_send(tx)
-    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+    h = tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
+    try:
+        receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+    except Exception as e:
+        # patch_tx_outcome_unknown: the pull was sent and its outcome is unseen. No invitation is created,
+        # so if it lands the sponsor's VSP sits in escrow with no code: log it for a manual refund.
+        logger.error("invite escrow pull %s from %s (%d wei) sent but UNCONFIRMED — no invitation created; "
+                     "refund by hand if it landed: %s", h, sponsor, amount_wei, e)
+        raise HTTPException(502, f"The escrow transfer was sent but not confirmed (tx {h}). No invitation was "
+                                 "created. If the VSP left your wallet, contact support with this hash.")
     _record_spend(receipt, tx)  # patch_invite_metered
     if receipt.status == 0:
         raise HTTPException(502, "Escrow transfer reverted on-chain")
-    return tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
+    return h
 
 
 class PayoutUnconfirmed(Exception):
@@ -171,8 +180,9 @@ class PayoutUnconfirmed(Exception):
 
 def escrow_pay(to: str, amount_wei: int) -> str:
     """transfer(escrow → to, amount). Returns the tx hash once the transfer is confirmed.
-    Raises PayoutUnconfirmed if it was sent and no receipt came (do NOT reopen the invitation); any other exception
-    means nothing moved: the send failed, or the transfer reverted."""
+    Raises PayoutUnconfirmed if it was sent and its outcome was not seen — a receipt timeout, or an RPC failure at
+    or after the broadcast (do NOT reopen the invitation). Any other exception means nothing moved: the node
+    refused the transaction, or the transfer reverted. patch_tx_outcome_unknown"""
     from web3 import Web3
     from relay_wallet import w3, account, sign_and_send
     tx = _token().functions.transfer(Web3.to_checksum_address(to), amount_wei) \
@@ -180,7 +190,7 @@ def escrow_pay(to: str, amount_wei: int) -> str:
     try:
         tx_hash = sign_and_send(tx)
     except Exception as e:
-        if type(e).__name__ == "TxTimeoutError" and getattr(e, "tx_hash", None):
+        if getattr(e, "tx_hash", None) and any(c.__name__ == "TxTimeoutError" for c in type(e).__mro__):
             raise PayoutUnconfirmed(str(e.tx_hash))
         raise
     h = tx_hash if isinstance(tx_hash, str) else tx_hash.hex()

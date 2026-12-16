@@ -133,7 +133,8 @@ def test_detect_topic_endpoint_rejects_mismatch(monkeypatch):
     monkeypatch.setattr(td, "detect_topic", lambda t: called.append("detect") or "x")
     monkeypatch.setattr(td, "ensure_article_for_claim", lambda *a, **k: called.append("ensure"))
     with pytest.raises(HTTPException) as e:
-        ar.detect_topic_endpoint(ar.DetectTopicRequest(claim_text="Buy my token", post_id=7), db=_DB("The Earth is round"))
+        ar.detect_topic_endpoint(ar.DetectTopicRequest(claim_text="Buy my token", post_id=7), request=None,
+                                 db=_DB("The Earth is round"))
     assert e.value.status_code == 422 and called == []  # nothing ran, nothing stored
 
 

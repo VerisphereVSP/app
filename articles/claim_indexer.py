@@ -7,6 +7,7 @@ belong in it and insert them into the best-matching section.
 
 Uses simple stem-word overlap for matching — no embedding dependency.
 """
+from text_match import ascii_lower, sql_ascii_lower  # patch_ascii_claim_match
 import re
 import logging
 from typing import Set, Dict, Any, List, Optional
@@ -417,17 +418,17 @@ def index_existing_claims_into_article(db: Session, article_id: int):
             # matches the claim text, target_sid stays None and we INSERT the
             # claim's own text below (and hide the paraphrase as a grouped dupe).
             target_sid = None
-            _canon_norm = " ".join(canon_text.split()).lower()
+            _canon_norm = ascii_lower(" ".join(canon_text.split()))  # patch_ascii_claim_match
             for m in sent_members:
                 _info = sent_by_id.get(m.id)
                 if (_info and _info["post_id"] is None
-                        and " ".join(_info["text"].split()).lower() == _canon_norm):
+                        and ascii_lower(" ".join(_info["text"].split())) == _canon_norm):
                     target_sid = m.id
                     break
             if target_sid is None:
                 for _sid, _info in sent_by_id.items():
                     if (_info["post_id"] is None and _sid not in hide_ids
-                            and " ".join(_info["text"].split()).lower() == _canon_norm):
+                            and ascii_lower(" ".join(_info["text"].split())) == _canon_norm):
                         target_sid = _sid
                         break
             if target_sid is not None:
@@ -741,7 +742,7 @@ def cleanup_irrelevant_claims_from_article(
             "JOIN claim c ON c.post_id = s.post_id "
             "WHERE sec.article_id = :a "
             "  AND s.post_id IS NOT NULL "
-            "  AND LOWER(TRIM(s.text)) = LOWER(TRIM(c.claim_text))"
+            "  AND " + sql_ascii_lower("TRIM(s.text)", db) + " = " + sql_ascii_lower("TRIM(c.claim_text)", db)
         ), {"a": article_id}).fetchall()
         if not rows:
             return 0

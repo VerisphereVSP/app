@@ -45,6 +45,20 @@ class TxTimeoutError(Exception):
         super().__init__(f"no receipt within {timeout:g}s (tx_hash={tx_hash})")
 
 
+class TxOutcomeUnknownError(TxTimeoutError):
+    """patch_tx_outcome_unknown: the signed transaction was (or may have been) handed to the network and
+    its outcome was not seen — the RPC failed while broadcasting or while waiting for the receipt. That
+    is the same situation as a receipt timeout: the transfer may still land, so nothing may be sent
+    again on the strength of this error. A subclass of TxTimeoutError so every caller that already
+    handles "sent, not confirmed" handles this too."""
+
+    def __init__(self, tx_hash: str, cause: str = ""):
+        Exception.__init__(self, f"outcome unknown after broadcast (tx_hash={tx_hash}): {cause}")
+        self.tx_hash = tx_hash
+        self.timeout = 0
+        self.cause = cause
+
+
 class TxRevertedError(Exception):
     """Raised by sign_and_send when wait_for_transaction_receipt returns
     status==0 (on-chain revert), or (for the no-fallback gas policy) when gas
@@ -162,6 +176,22 @@ def build_w3(rpc_urls, *, conn_err_msg="Web3 RPC not connected", require_connect
     return w3
 
 
+def _is_not_found(err) -> bool:
+    """True when a lookup failed because the transaction does not exist (not because the RPC failed)."""
+    return type(err).__name__ == "TransactionNotFound"
+
+
+def _node_refused(err) -> bool:
+    """True when the node answered a broadcast with a JSON-RPC error (nonce, funds, underpriced...),
+    as opposed to a transport failure where no answer came back. web3 6 raises ValueError for an RPC
+    error response; web3 7 raises Web3RPCError."""
+    if isinstance(err, ValueError):
+        # an RPC error response carries the node's {"code", "message"}; a garbled or cut-off reply
+        # (JSONDecodeError is a ValueError too) is not an answer
+        return bool(err.args) and isinstance(err.args[0], dict) and "message" in err.args[0]
+    return any(c.__name__ in ("Web3RPCError", "ContractLogicError") for c in type(err).__mro__)
+
+
 def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
                        logger=None, label="sign_and_send", on_timeout="return"):
     """Return a sign_and_send(tx) bound to `account` / `w3` with the given receipt
@@ -220,7 +250,36 @@ def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
                     )
 
         signed = account.sign_transaction(tx)
-        tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+        raw_tx = signed.raw_transaction
+        # patch_tx_outcome_unknown: the hash is known before anything is sent, so an error at or after
+        # the broadcast can always be reported with the hash it concerns.
+        from web3 import Web3 as _Web3
+        _canonical = "0x" + _Web3.keccak(raw_tx).hex().lower().removeprefix("0x")
+
+        def _unknown(stage, err):
+            """An RPC failure at or after the broadcast: same handling as a receipt timeout."""
+            cause = f"{stage}: {type(err).__name__}: {err}"
+            if on_timeout == "raise":
+                log.warning("%s: %s for %s — not counted as landed", label, cause, _canonical)
+                raise TxOutcomeUnknownError(_canonical, cause)
+            log.warning("%s: %s for %s; outcome unknown, returning hash", label, cause, _canonical)
+            return _canonical
+
+        try:
+            w3.eth.send_raw_transaction(raw_tx)
+        except Exception as e:
+            # Did the network take it anyway? (A dropped connection after the node accepted it, or a
+            # failover re-send answered "already known".)
+            try:
+                known = w3.eth.get_transaction(_canonical) is not None
+            except Exception as e2:
+                known = None if not _is_not_found(e2) else False
+            if known is False and _node_refused(e):
+                raise  # the node answered and refused it: nothing was sent
+            if known is not True:
+                return _unknown("broadcast", e)
+            log.warning("%s: broadcast raised %s but %s is known to the node — waiting for it",
+                        label, type(e).__name__, _canonical)
 
         # Wait for the receipt before returning so the caller's next tx sees the
         # updated chain state (avoids races on stake flips: withdraw old side then
@@ -229,11 +288,10 @@ def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
         #   status == 0  -> on-chain revert: raise TxRevertedError carrying the hash.
         #   timeout      -> caller may still want the hash (relay records it and the
         #                   resolve_pending_txs watcher catches up); warn, don't raise.
+        #   other error  -> the same as a timeout: the transaction is out, its outcome unseen.
         from web3.exceptions import TimeExhausted
-        _raw = tx_hash.hex().lower().removeprefix("0x")
-        _canonical = "0x" + _raw
         try:
-            receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
+            receipt = w3.eth.wait_for_transaction_receipt(_canonical, timeout=receipt_timeout)
         except TimeExhausted:
             if on_timeout == "raise":  # patch_tx_fee_headroom
                 log.warning("%s: no receipt for %s within %ss — not counted as landed",
@@ -244,6 +302,8 @@ def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
                 label, _canonical,
             )
             return _canonical
+        except Exception as e:
+            return _unknown("receipt", e)
         if getattr(receipt, "status", 1) == 0:
             raise TxRevertedError(_canonical, receipt=receipt)
         return _canonical

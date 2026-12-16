@@ -13,6 +13,7 @@ Suitable for single-process deployment. For multi-process, switch to Redis.
 """
 
 import os
+import re
 import time
 import logging
 from collections import defaultdict
@@ -248,6 +249,35 @@ def _spend(bucket: str, ip: str, n: int, per_ip: int, window: int, daily: int, w
     if not ok:
         logger.warning("%s global daily budget exhausted", bucket)
         raise HTTPException(503, "Temporarily unavailable — daily budget reached. Try again tomorrow.")
+
+
+# patch_ondemand_index_budget (reported by Rachman Syarifudin, 2026-12-15): GET /api/portfolio/{address} indexes every
+# post for an address it has not seen. The throttle was per address, and the caller chooses the address, so each
+# request with a fresh one walked the whole corpus (RPC reads and DB writes per post). The walk is now also bounded
+# for all callers together, and is not started for a string that is not an address.
+ONDEMAND_INDEX_TTL = _int_env("ONDEMAND_INDEX_TTL", 600)          # seconds before one address is walked again
+ONDEMAND_INDEX_PER_MIN = _int_env("ONDEMAND_INDEX_PER_MIN", 6)    # walks per minute, all callers together
+_ondemand_seen: dict = {}
+_ondemand_recent: list = []
+_ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def ondemand_index_allowed(address: str, now: float | None = None) -> bool:
+    """True (and the walk is counted) when an on-demand index for `address` may start now."""
+    now = time.time() if now is None else now
+    addr = (address or "").lower()
+    if not _ADDRESS_RE.fullmatch(addr):
+        return False
+    if ONDEMAND_INDEX_TTL > 0 and now - _ondemand_seen.get(addr, 0.0) < ONDEMAND_INDEX_TTL:
+        return False
+    _ondemand_recent[:] = [t for t in _ondemand_recent if now - t < 60]
+    if len(_ondemand_recent) >= ONDEMAND_INDEX_PER_MIN:
+        return False
+    if len(_ondemand_seen) > 5000:
+        _ondemand_seen.clear()
+    _ondemand_seen[addr] = now
+    _ondemand_recent.append(now)
+    return True
 
 
 def spend_ai_budget(request, bucket: str = "ai") -> None:

@@ -1,5 +1,6 @@
 # app/semantic.py
 from __future__ import annotations
+from text_match import sql_ascii_lower  # patch_ascii_claim_match
 import re
 import unicodedata
 from typing import Any, Dict, List, Literal, Optional
@@ -29,8 +30,8 @@ def normalize_claim_text(t):
     return t
 
 
-def ensure_claim(db, claim_text):
-    """Insert claim if not present. Returns claim_id."""
+def find_claim(db, claim_text):
+    """claim_id of a stored claim with this text (exact, then normalized), or None. Writes nothing."""
     h = content_hash(claim_text)
     row = db.execute(
         text("SELECT claim_id FROM claim WHERE content_hash=:h"), {"h": h}
@@ -46,6 +47,15 @@ def ensure_claim(db, claim_text):
         ).fetchone()
         if row:
             return int(row[0])
+    return None
+
+
+def ensure_claim(db, claim_text):
+    """Insert claim if not present. Returns claim_id."""
+    found = find_claim(db, claim_text)
+    if found is not None:
+        return found
+    h = content_hash(claim_text)
 
     row = db.execute(
         text(
@@ -78,8 +88,16 @@ def get_post_id(db, claim_id):
     return None
 
 
-def compute_one(db, claim_text, top_k=5):
-    cid = ensure_claim(db, claim_text)
+def compute_one(db, claim_text, top_k=5, create=True):
+    """Hash, stored id, on-chain post and nearest stored claims for a text. With create=False the text is only
+    looked up: one the app has not stored is reported as new, and nothing is written or embedded."""
+    if create:
+        cid = ensure_claim(db, claim_text)
+    else:
+        cid = find_claim(db, claim_text)
+        if cid is None:
+            return {"hash": content_hash(claim_text), "claim_id": None, "post_id": None,
+                    "classification": classify(0.0), "max_similarity": 0.0, "similar": []}
     post_id = get_post_id(db, cid)
 
     similar = []
@@ -150,7 +168,8 @@ def find_best_onchain_match(db, sentence_text, exclude_post_ids=None):
     # Strategy 1: exact text match
     row = db.execute(
         text("SELECT claim_id, claim_text, post_id FROM claim "
-             "WHERE post_id IS NOT NULL AND LOWER(TRIM(claim_text)) = LOWER(TRIM(:t)) LIMIT 1"),
+             "WHERE post_id IS NOT NULL AND " + sql_ascii_lower("TRIM(claim_text)", db) + " = "
+             + sql_ascii_lower("TRIM(:t)", db) + " LIMIT 1"),  # patch_ascii_claim_match
         {"t": sentence_text},
     ).fetchone()
     if row and int(row[2]) not in exclude_post_ids:

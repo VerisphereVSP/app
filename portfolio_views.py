@@ -24,10 +24,6 @@ from sqlalchemy.orm import Session
 # load ('forever to load', esp. when switching accounts). It only needs to run
 # once to backfill history — the 15s background indexer keeps new stakes fresh —
 # so throttle it per address. Env-tunable; 0 disables the throttle.
-import os as _os
-import time as _time
-_ONDEMAND_INDEX_TTL = int(_os.getenv("ONDEMAND_INDEX_TTL", "600"))  # seconds
-_ondemand_index_seen: dict = {}
 from mm_wallet import w3
 from config import PROTOCOL_VIEWS_ADDRESS, POST_REGISTRY_ADDRESS
 from chain.abi import PROTOCOL_VIEWS_ABI, POST_REGISTRY_ABI
@@ -86,10 +82,11 @@ def portfolio_fast(address: str, db: Session = Depends(get_db)):
     ), {"addr": address.lower()}).fetchone()
 
     if not has_data:
-        # patch_ondemand_index_throttle: backfill at most once per address per TTL.
-        _addr_l = address.lower()
-        if _ONDEMAND_INDEX_TTL <= 0 or (_time.time() - _ondemand_index_seen.get(_addr_l, 0.0)) >= _ONDEMAND_INDEX_TTL:
-            # On-demand: index all posts for this user
+        # patch_ondemand_index_throttle / patch_ondemand_index_budget: backfill at most once per address per TTL,
+        # and a bounded number of times per minute for all callers together (rate_limit.ondemand_index_allowed
+        # records the attempt, so an empty or RPC-failing address is not re-scanned on every load).
+        from rate_limit import ondemand_index_allowed
+        if ondemand_index_allowed(address):
             try:
                 from chain_indexer import index_post
                 posts = db.execute(sql_text("SELECT post_id FROM chain_post")).fetchall()
@@ -98,13 +95,7 @@ def portfolio_fast(address: str, db: Session = Depends(get_db)):
             except Exception as e:
                 import logging
                 logging.getLogger(__name__).warning("On-demand user index failed: %s", e)
-            finally:
-                # record the attempt regardless of outcome so an empty (or RPC-
-                # failing) address isn't re-scanned on every load; bound the cache.
-                if len(_ondemand_index_seen) > 5000:
-                    _ondemand_index_seen.clear()
-                _ondemand_index_seen[_addr_l] = _time.time()
-    
+
     positions = get_user_positions(db, address)
     # PATCH: filter ghost lots (burned-to-zero positions that still exist in DB)
     positions = [p for p in positions if p.get("user_total", 0) >= 0.001]
