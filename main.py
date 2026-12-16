@@ -185,6 +185,8 @@ class PublicCORSMiddleware(_PubBHM):
         return await call_next(request)
 
 
+import claim_hide as _claim_hide
+_claim_hide.install(app)  # patch_hide_everywhere: innermost, so every response body is scrubbed of hidden claim text
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(PublicCORSMiddleware)  # outermost: wraps rate-limit 429s too
 
@@ -429,8 +431,13 @@ def get_contracts():
 @app.get("/api/claim-status/{claim_text}")
 def claim_status(claim_text: str, user: str = None, db: Session = Depends(get_db)):
     """Return full claim state including on-chain stakes and verity score.
-    Uses strict hash matching only — no fuzzy/similarity resolution."""
-    on_chain = compute_one(db, claim_text, top_k=5)
+    Uses strict hash matching only — no fuzzy/similarity resolution.
+
+    patch_claim_status_readonly (reported by Rachman Syarifudin, 2026-12-15): a read. It used to store any text it
+    was given as a new claim row and pay for its embedding, with no login and outside the AI budget; unmoderated
+    text planted that way then came back in other callers' similar[] lists. Text the app has not seen is now
+    answered as new, with nothing written and no model call."""
+    on_chain = compute_one(db, claim_text, top_k=5, create=False)
     post_id = on_chain.get("post_id")
 
     result = {

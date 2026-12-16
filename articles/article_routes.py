@@ -709,7 +709,7 @@ class DetectTopicRequest(BaseModel):
     post_id: int
 
 @router.post("/claims/detect-topic")
-def detect_topic_endpoint(req: DetectTopicRequest, db: Session = Depends(get_db)):
+def detect_topic_endpoint(req: DetectTopicRequest, request: Request, db: Session = Depends(get_db)):
     """Auto-detect topic for a standalone claim, store the association,
     and trigger background article generation if needed.
     Returns immediately with the detected topic."""
@@ -726,31 +726,49 @@ def detect_topic_endpoint(req: DetectTopicRequest, db: Session = Depends(get_db)
     # existing claim's topic (>= snap threshold) so near-dup claims share article
     # placement; LLM detect only when there is no strong neighbour. snap_topic returns
     # None gracefully if this claim's embedding isn't computed yet.
-    topic = snap_topic(db, req.post_id) or detect_topic(req.claim_text)
-    if not topic:
-        return {"topic": None, "status": "detection_failed"}
+    #
+    # patch_detect_topic_metered (reported by Rachman Syarifudin, 2026-12-15): this route was outside the AI budget
+    # and asked the model again on every repeat of the same request. A claim that already has a topic and a place
+    # in an article is now answered from what is stored, with nothing called. Each step that can reach the model
+    # (naming the topic, placing the claim or generating its article) is charged to the AI budget first.
+    stored = db.execute(sql_text(
+        "SELECT topic FROM claim WHERE claim_text = :ct AND topic IS NOT NULL AND btrim(topic) <> '' LIMIT 1"
+    ), {"ct": req.claim_text}).fetchone()
+    placed = db.execute(sql_text(
+        "SELECT 1 FROM article_sentence WHERE post_id = :pid LIMIT 1"
+    ), {"pid": req.post_id}).fetchone()
+    if stored and placed:
+        return {"topic": stored[0], "status": "ok"}
+    spend_ai_budget(request)
+    if stored:
+        topic = stored[0]
+    else:
+        topic = snap_topic(db, req.post_id) or detect_topic(req.claim_text)
+        if not topic:
+            return {"topic": None, "status": "detection_failed"}
 
-    # Store topic association in the claim table
-    try:
-        # keyed by claim_text (claim.post_id is NULL in practice -> the old
-        # UPDATE silently matched 0 rows); only-if-empty mirrors the worker's guard
-        # so this endpoint never overwrites an established topic.
-        db.execute(sql_text(
-            "UPDATE claim SET topic = :t "
-            "WHERE claim_text = :ct AND (topic IS NULL OR btrim(topic) = '')"
-        ), {"t": topic, "ct": req.claim_text})
-        db.commit()
-    except Exception:
+        # Store topic association in the claim table
         try:
-            db.rollback()
+            # keyed by claim_text (claim.post_id is NULL in practice -> the old
+            # UPDATE silently matched 0 rows); only-if-empty mirrors the worker's guard
+            # so this endpoint never overwrites an established topic.
+            db.execute(sql_text(
+                "UPDATE claim SET topic = :t "
+                "WHERE claim_text = :ct AND (topic IS NULL OR btrim(topic) = '')"
+            ), {"t": topic, "ct": req.claim_text})
+            db.commit()
         except Exception:
-            pass
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
     # Ensure article exists (generates in background if not)
-    try:
-        ensure_article_for_claim(db, req.claim_text, req.post_id, topic)
-    except Exception as e:
-        logger.warning("ensure_article_for_claim failed: %s", e)
+    if not placed:
+        try:
+            ensure_article_for_claim(db, req.claim_text, req.post_id, topic)
+        except Exception as e:
+            logger.warning("ensure_article_for_claim failed: %s", e)
 
     return {"topic": topic, "status": "ok"}
 

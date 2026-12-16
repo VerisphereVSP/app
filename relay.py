@@ -117,6 +117,7 @@ def _detect_tx_type(calldata_hex, to_addr):
 
 # Known custom errors — selector → human message
 from relay_errors import _KNOWN_ERRORS, _decode_revert_reason, _revert_selector_and_arg, SETTLE_FIRST_SELECTOR  # patch_game_b: testable without RPC
+from relay_accounting import ExecuteWouldRevert, execute_gas, preflight_call, reverted_cost_wei  # patch_relay_revert_accounting
 
 router = APIRouter()
 
@@ -784,12 +785,10 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         # Pre-flight simulation for non-create calls
         if not is_create:
             try:
-                w3.eth.call({
-                    "from": Web3.to_checksum_address(req.from_),
-                    "to":   Web3.to_checksum_address(req.to),
-                    "data": "0x" + calldata_hex,
-                    "value": req.value,
-                })
+                # patch_relay_revert_accounting: simulated with the gas the request was signed with, so a
+                # request that cannot finish on that gas fails here and not on chain at the relay's cost
+                w3.eth.call(preflight_call(Web3.to_checksum_address(req.from_), Web3.to_checksum_address(req.to),
+                                           "0x" + calldata_hex, req.value, req.gas))
             except Exception as sim_err:
                 reason = _decode_revert_reason(sim_err)
                 logger.info("Pre-flight simulation reverted: %s", reason)
@@ -817,10 +816,15 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         from config import (RELAY_FEE_COLLECT_GAS, RELAY_FEE_FORWARD_OVERHEAD_GAS, RELAY_FEE_QUOTE_STALE_FACTOR,
                             RELAY_OUTER_GAS_OVERHEAD)
         try:
-            exec_gas = int(fwd.functions.execute(request_data).estimate_gas({"from": _relay_account.address}))
-        except Exception as e:
-            logger.info("execute gas estimate unavailable (%s); using the signed gas limit", str(e)[:80])
-            exec_gas = int(req.gas) + RELAY_FEE_FORWARD_OVERHEAD_GAS
+            # patch_relay_revert_accounting: an execute that reverts in the estimate would revert on chain,
+            # where the relay pays and the request can be sent again; it is refused here
+            exec_gas = execute_gas(
+                lambda: fwd.functions.execute(request_data).estimate_gas({"from": _relay_account.address}),
+                req.gas, RELAY_FEE_FORWARD_OVERHEAD_GAS)
+        except ExecuteWouldRevert as e:
+            reason = _decode_revert_reason(e.cause)
+            logger.info("execute would revert (from=%s to=%s): %s", req.from_, req.to, reason)
+            raise HTTPException(400, f"This request would fail on chain and was not sent: {reason}")
         # patch_relay_gas_fee_4: the outer limit is the signed request gas + a fixed overhead (the Forwarder must be
         # able to forward the full signed gas); the chain bills max(used, limit / 2) — quote exactly that.
         outer_limit = int(req.gas) + RELAY_OUTER_GAS_OVERHEAD
@@ -891,6 +895,11 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
             tx_hash = e.tx_hash
             tx_status = "reverted"
             record_revert(req.from_)  # patch_f7rg_relay_guard_wirein: feed the throttle
+            try:  # patch_relay_revert_accounting: a reverted transaction cost gas too; count it in the hourly limit
+                from rate_limit import record_relay_spend
+                record_relay_spend(reverted_cost_wei(tx, e))
+            except Exception:
+                logger.debug("spend accounting skipped", exc_info=True)
             logger.warning(
                 "Async relay tx reverted on-chain (from=%s to=%s tx=%s); "
                 "recording tx_log row so unified pipeline can surface failure",
