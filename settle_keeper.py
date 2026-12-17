@@ -31,6 +31,12 @@ does not grow with the number of posts:
     not left forever: any post with stake (or in the due set) that is SETTLE_MAX_AGE_EPOCHS
     behind is settled regardless of the budget;
   * a post with no stake, feeding nothing, is left alone — its settlement moves no VSP.
+keeper_standing: "feeding nothing" is read from the chain, not assumed from the stake. A post
+whose last settlement recorded weight (its ScoreEngine snapshot) keeps passing that record to
+the claims it links to until it is settled again. So a post whose stake has fallen below the
+activity threshold while its snapshot still shows an active weight is DUE, ahead of everything
+else in the pass: one settlement rewrites the snapshot to what is staked now. Once the record
+matches the stake the post is ordinary again (idle if empty).
 The on-demand repair (a user hit SettleFirst) is outside the budget. Every send's cost is
 recorded as the ops metric settle_spend_avax (label epoch), which is also how a restarted
 worker knows what the epoch has already spent. A post whose stake cannot be read is treated as
@@ -59,6 +65,11 @@ MAX_AGE_EPOCHS = int(os.getenv("SETTLE_MAX_AGE_EPOCHS", "7"))
 DEFAULT_SETTLE_GAS = 300_000  # used only when the node cannot estimate
 _POLICY_ABI = [{"type": "function", "name": "minTotalStakeVSP", "stateMutability": "view",
                 "inputs": [], "outputs": [{"name": "", "type": "uint256"}]}]
+# keeper_standing
+_SCORE_ABI = [{"type": "function", "name": "getSnapshot", "stateMutability": "view",
+               "inputs": [{"name": "postId", "type": "uint256"}],
+               "outputs": [{"name": "seeded", "type": "bool"}, {"name": "epoch", "type": "uint32"},
+                           {"name": "T", "type": "uint96"}, {"name": "vs", "type": "int128"}]}]
 
 _last_pass_epoch = -1
 _stats = {"passes": 0, "settled": 0, "failed": 0, "last_lag_posts": 0,
@@ -143,9 +154,10 @@ def _load_links(db) -> list[tuple[int, int, int]]:
 # ── patch_keeper_budget: which posts a pass settles ─────────────────────────────────────────
 def plan_pass(order, links, last, info, threshold, epoch, max_age):
     """Pure planning. `order` = every post in keeper order; `links` = (parent, child, link);
-    `last` = {post: lastSnapshotEpoch}; `info` = {post: (live_total, settled_total) or None when
-    it could not be read}; `threshold` = the activity threshold in wei, or None when unknown
-    (then any stake counts as active).
+    `last` = {post: lastSnapshotEpoch}; `info` = {post: (live_total, settled_total[, recorded])
+    or None when it could not be read}, where `recorded` is the weight in the post's ScoreEngine
+    snapshot (0 when absent or not read); `threshold` = the activity threshold in wei, or None
+    when unknown (then any stake counts as active).
 
     Returns (daily, units, forced, idle):
       daily  — the due posts not yet at `epoch`, most urgent first (stake changed since the last
@@ -153,10 +165,18 @@ def plan_pass(order, links, last, info, threshold, epoch, max_age):
       units  — {due post: [the staked parents and links one hop behind it that are not at
                `epoch` either, then the post]} — what settling it costs;
       forced — posts with stake (or due) that are `max_age` or more epochs behind;
-      idle   — posts not at `epoch` that are left alone (no stake, feeding nothing)."""
+      idle   — posts not at `epoch` that are left alone (no stake, no recorded weight).
+
+    keeper_standing: a post whose snapshot still records an active weight that its stake no
+    longer backs is due and goes first — until it is settled the claims it links to keep
+    reading that record."""
+    def recorded(p):
+        i = info.get(p)
+        return i[2] if (i is not None and len(i) > 2) else 0
+
     def has(p):
         i = info.get(p)
-        return True if i is None else (i[0] > 0 or i[1] > 0)
+        return True if i is None else (i[0] > 0 or i[1] > 0 or recorded(p) > 0)
 
     def core(p):
         i = info.get(p)
@@ -166,7 +186,15 @@ def plan_pass(order, links, last, info, threshold, epoch, max_age):
             return i[0] > 0 or i[1] > 0
         return i[0] >= threshold or i[1] >= threshold
 
-    due = {p for p in order if core(p)}
+    def overstated(p):
+        """The snapshot records an active weight; the stake is below it and no longer active."""
+        i = info.get(p)
+        if i is None or core(p):
+            return False
+        r = recorded(p)
+        return r > max(i[0], i[1]) and (r >= threshold if threshold and threshold > 0 else True)
+
+    due = {p for p in order if core(p) or overstated(p)}
     changed = True
     while changed:  # everything an active post feeds through a staked link, to a fixpoint
         changed = False
@@ -190,7 +218,7 @@ def plan_pass(order, links, last, info, threshold, epoch, max_age):
     def urgency(p):
         i = info.get(p)
         moved = 0 if (i is None or i[0] != i[1]) else 1
-        return (moved, -(i[0] if i else 0), p)
+        return (0 if overstated(p) else 1, moved, -(i[0] if i else 0), p)
 
     daily = sorted((p for p in order if p in due and pending(p)), key=urgency)
     units = {t: unit(t) for t in daily}
@@ -209,11 +237,30 @@ def _threshold_wei(w3, engine):
         return None
 
 
-def _stake_info(engine, pid):
-    """(live total, total at the last settlement) in wei, or None when it cannot be read."""
+def _score_engine(w3, engine):
+    """The ScoreEngine the StakeEngine settles through, or None (not wired, or not readable)."""
+    try:
+        addr = engine.functions.scoreEngine().call()
+        if not addr or int(str(addr), 16) == 0:
+            return None
+        return w3.eth.contract(address=addr, abi=_SCORE_ABI)
+    except Exception as e:
+        logger.warning("settle_keeper: ScoreEngine not readable (%s) — recorded weights are not checked", e)
+        return None
+
+
+def _stake_info(engine, pid, score=None, threshold=None):
+    """(live total, total at the last settlement, weight recorded in the snapshot) in wei, or None
+    when it cannot be read. The snapshot is read only for a post that is not active by its stake
+    (keeper_standing): an active post is settled every epoch anyway."""
     try:
         a, d = engine.functions.getPostTotals(pid).call()
-        return int(a) + int(d), int(engine.functions.settledTotal(pid).call())
+        live, settled = int(a) + int(d), int(engine.functions.settledTotal(pid).call())
+        recorded = 0
+        floor = threshold if threshold and threshold > 0 else 1
+        if score is not None and live < floor and settled < floor:
+            recorded = int(score.functions.getSnapshot(pid).call()[2])
+        return live, settled, recorded
     except Exception:
         return None
 
@@ -329,7 +376,8 @@ def poll_once(db_session_factory) -> None:
     # patch_keeper_budget: settle what is due, most urgent first, within the daily budget.
     keeper = sk._state["account"].address
     threshold = _threshold_wei(w3, engine)
-    info = {pid: _stake_info(engine, pid) for pid in order}
+    score = _score_engine(w3, engine)
+    info = {pid: _stake_info(engine, pid, score, threshold) for pid in order}
     daily, units, forced, idle = plan_pass(order, links, last, info, threshold, current_epoch, MAX_AGE_EPOCHS)
     price = _gas_price_wei(w3)
     est: dict[int, int] = {}
