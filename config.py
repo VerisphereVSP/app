@@ -293,6 +293,7 @@ RELAY_FEE_COLLECT_GAS = int(os.getenv("RELAY_FEE_COLLECT_GAS", "60000"))  # gas 
 # empty = legacy behaviour (the relay wallet is the spender and calls transferFrom itself).
 FEE_COLLECTOR_ADDRESS = (os.getenv("FEE_COLLECTOR_ADDRESS", "") or DEPLOYED.get("FeeCollector", "") or "").strip()
 RELAY_FEE_COLLECT_GAS_CONTRACT = int(os.getenv("RELAY_FEE_COLLECT_GAS_CONTRACT", "90000"))  # FeeCollector.collect: transferFrom + window + event
+RELAY_FEE_PERMIT_GAS = int(os.getenv("RELAY_FEE_PERMIT_GAS", "75000"))  # patch_relay_permit_means: gas of one permit() the relay sends; billed max(this, limit / 2)
 RELAY_FEE_FORWARD_OVERHEAD_GAS = int(os.getenv("RELAY_FEE_FORWARD_OVERHEAD_GAS", "90000"))  # Forwarder.execute over the inner call (pre-signature quote)
 # patch_relay_gas_fee_4: Avalanche bills max(gas used, gas limit / 2) — proven 2026-10-11 by a 21,000-gas self-transfer
 # with a 1,000,000 limit billed at 500,000 (Fuji tx 0x93201ba4…). So the outer limit is the signed request gas plus a

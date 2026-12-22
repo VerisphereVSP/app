@@ -137,7 +137,7 @@ class TestRelayLimitKeys:
         i = flow.index
         assert i("fwd.functions.verify(request_data).call()") < i("_admit_sender(req.from_, held)")
         # patch_relay_free_checks_first: nothing the relay pays for runs before the free refusals
-        assert i("_admit_sender(req.from_, held)") < i("_gate_memo(calldata_hex)") < i("_moderate_claim(calldata_hex)") < i("_execute_permit(body.permit)")
+        assert i("_admit_sender(req.from_, held)") < i("_gate_memo(calldata_hex)") < i("_moderate_claim(calldata_hex)") < i("_permits_to_send(body, calldata_hex)") < i("_execute_permit(_permit)")  # patch_relay_permit_means
         handler = src[src.index("async def relay_async("):src.index("def _admit_sender(")]
         assert "_enter_flight" not in handler and "from_" not in handler
 

@@ -19,6 +19,7 @@ web3 is imported lazily (only inside build_w3 and inside the signer's TimeExhaus
 handling) so importing this module pulls no heavy deps — matching the original
 modules' inline `from web3.exceptions import TimeExhausted`.
 """
+import threading
 import logging
 import os
 
@@ -192,6 +193,22 @@ def _node_refused(err) -> bool:
     return any(c.__name__ in ("Web3RPCError", "ContractLogicError") for c in type(err).__mro__)
 
 
+_address_locks: dict = {}
+_address_locks_guard = threading.Lock()
+
+
+def _address_lock(address) -> "threading.Lock":
+    """patch_nonce_lock: the lock for one signing address in this process. Another process signing with the same
+    address (the fee collector in the worker) is not covered by it; that pair still relies on the node refusing
+    the second transaction, as before."""
+    key = str(address).lower()
+    with _address_locks_guard:
+        lock = _address_locks.get(key)
+        if lock is None:
+            lock = _address_locks[key] = threading.Lock()
+        return lock
+
+
 def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
                        logger=None, label="sign_and_send", on_timeout="return"):
     """Return a sign_and_send(tx) bound to `account` / `w3` with the given receipt
@@ -229,57 +246,65 @@ def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
             gp = w3.eth.gas_price
             tx["gasPrice"] = max(gp * 120 // 100, gp + TX_PRIORITY_FLOOR_WEI)  # patch_tx_fee_headroom
 
-        tx["nonce"] = w3.eth.get_transaction_count(account.address, "pending")
-        tx["chainId"] = w3.eth.chain_id
-
-        if "gas" not in tx:
-            try:
-                tx["gas"] = w3.eth.estimate_gas(tx)
-            except Exception:
-                if gas_estimate_fallback is not None:
-                    # mm_wallet: estimate failed (often a transient RPC issue);
-                    # broadcast with a conservative default gas limit.
-                    tx["gas"] = gas_estimate_fallback
-                else:
-                    # treasury_wallet: estimate_gas reverts if the call itself
-                    # would revert (e.g. mint over cap). Surface that as a revert
-                    # rather than guessing a gas limit and broadcasting a doomed tx.
-                    raise TxRevertedError(
-                        "0x0",
-                        message="gas estimation reverted (call would revert pre-broadcast)",
-                    )
-
-        signed = account.sign_transaction(tx)
-        raw_tx = signed.raw_transaction
-        # patch_tx_outcome_unknown: the hash is known before anything is sent, so an error at or after
-        # the broadcast can always be reported with the hash it concerns.
-        from web3 import Web3 as _Web3
-        _canonical = "0x" + _Web3.keccak(raw_tx).hex().lower().removeprefix("0x")
-
-        def _unknown(stage, err):
-            """An RPC failure at or after the broadcast: same handling as a receipt timeout."""
-            cause = f"{stage}: {type(err).__name__}: {err}"
-            if on_timeout == "raise":
-                log.warning("%s: %s for %s — not counted as landed", label, cause, _canonical)
-                raise TxOutcomeUnknownError(_canonical, cause)
-            log.warning("%s: %s for %s; outcome unknown, returning hash", label, cause, _canonical)
-            return _canonical
-
+        # patch_nonce_lock: one transaction at a time per signing address, from the nonce read to the broadcast.
+        # Two requests in flight (relay and invitations share this address) could both read nonce N; one landed
+        # and the other was refused, or replaced the first. The receipt is awaited outside the lock.
+        _lock = _address_lock(account.address)
+        _lock.acquire()
         try:
-            w3.eth.send_raw_transaction(raw_tx)
-        except Exception as e:
-            # Did the network take it anyway? (A dropped connection after the node accepted it, or a
-            # failover re-send answered "already known".)
+            tx["nonce"] = w3.eth.get_transaction_count(account.address, "pending")
+            tx["chainId"] = w3.eth.chain_id
+
+            if "gas" not in tx:
+                try:
+                    tx["gas"] = w3.eth.estimate_gas(tx)
+                except Exception:
+                    if gas_estimate_fallback is not None:
+                        # mm_wallet: estimate failed (often a transient RPC issue);
+                        # broadcast with a conservative default gas limit.
+                        tx["gas"] = gas_estimate_fallback
+                    else:
+                        # treasury_wallet: estimate_gas reverts if the call itself
+                        # would revert (e.g. mint over cap). Surface that as a revert
+                        # rather than guessing a gas limit and broadcasting a doomed tx.
+                        raise TxRevertedError(
+                            "0x0",
+                            message="gas estimation reverted (call would revert pre-broadcast)",
+                        )
+
+            signed = account.sign_transaction(tx)
+            raw_tx = signed.raw_transaction
+            # patch_tx_outcome_unknown: the hash is known before anything is sent, so an error at or after
+            # the broadcast can always be reported with the hash it concerns.
+            from web3 import Web3 as _Web3
+            _canonical = "0x" + _Web3.keccak(raw_tx).hex().lower().removeprefix("0x")
+
+            def _unknown(stage, err):
+                """An RPC failure at or after the broadcast: same handling as a receipt timeout."""
+                cause = f"{stage}: {type(err).__name__}: {err}"
+                if on_timeout == "raise":
+                    log.warning("%s: %s for %s — not counted as landed", label, cause, _canonical)
+                    raise TxOutcomeUnknownError(_canonical, cause)
+                log.warning("%s: %s for %s; outcome unknown, returning hash", label, cause, _canonical)
+                return _canonical
+
             try:
-                known = w3.eth.get_transaction(_canonical) is not None
-            except Exception as e2:
-                known = None if not _is_not_found(e2) else False
-            if known is False and _node_refused(e):
-                raise  # the node answered and refused it: nothing was sent
-            if known is not True:
-                return _unknown("broadcast", e)
-            log.warning("%s: broadcast raised %s but %s is known to the node — waiting for it",
-                        label, type(e).__name__, _canonical)
+                w3.eth.send_raw_transaction(raw_tx)
+            except Exception as e:
+                # Did the network take it anyway? (A dropped connection after the node accepted it, or a
+                # failover re-send answered "already known".)
+                try:
+                    known = w3.eth.get_transaction(_canonical) is not None
+                except Exception as e2:
+                    known = None if not _is_not_found(e2) else False
+                if known is False and _node_refused(e):
+                    raise  # the node answered and refused it: nothing was sent
+                if known is not True:
+                    return _unknown("broadcast", e)
+                log.warning("%s: broadcast raised %s but %s is known to the node — waiting for it",
+                            label, type(e).__name__, _canonical)
+        finally:
+            _lock.release()
 
         # Wait for the receipt before returning so the caller's next tx sees the
         # updated chain state (avoids races on stake flips: withdraw old side then

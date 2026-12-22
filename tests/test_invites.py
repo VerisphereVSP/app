@@ -42,16 +42,22 @@ class FakeChain:
         self.balances = {}          # address → wei
         self.pulls, self.pays = [], []
         self.fail_pay = False
+        self.fail_pull = None
         self.n = 0
 
     def tx(self):
         self.n += 1
         return "0x" + f"{self.n:064x}"
 
-    def escrow_pull(self, sponsor, amount_wei, permit):
+    def escrow_precheck(self, sponsor, amount_wei, permit):  # patch_invite_row_first: the free checks, by themselves
         from fastapi import HTTPException
         if permit.owner.lower() != sponsor or permit.spender.lower() != ESCROW or int(permit.value) < amount_wei:
-            raise HTTPException(400, "bad permit")  # what the real escrow_pull does via _constrain_permit
+            raise HTTPException(400, "bad permit")  # what the real one does via _constrain_permit and the static call
+
+    def escrow_pull(self, sponsor, amount_wei, permit):
+        self.escrow_precheck(sponsor, amount_wei, permit)
+        if self.fail_pull is not None:
+            raise self.fail_pull
         self.pulls.append((sponsor, amount_wei))
         self.balances[ESCROW] = self.balances.get(ESCROW, 0) + amount_wei
         return self.tx()
@@ -72,6 +78,7 @@ class FakeChain:
 def chain(monkeypatch):
     c = FakeChain()
     monkeypatch.setattr(invites, "escrow_pull", c.escrow_pull)
+    monkeypatch.setattr(invites, "escrow_precheck", c.escrow_precheck)
     monkeypatch.setattr(invites, "escrow_pay", c.escrow_pay)
     monkeypatch.setattr(invites, "vsp_balance", c.vsp_balance)
     monkeypatch.setattr(invites, "escrow_address", lambda: ESCROW)
@@ -179,6 +186,99 @@ class TestIssue:
         _, c = db_and_client
         r = c.post("/api/invites", json={"amount_vsp": "1", "expires_days": 30, "permit": permit_for("1", spender="0x00000000000000000000000000000000000000ff")})
         assert r.status_code == 400
+
+
+class TestRowBeforePull:
+    """patch_invite_row_first (report of 2026-12-16): the sponsor's VSP never moves without a row to show for it."""
+
+    def rows(self, db_and_client):
+        S, _ = db_and_client
+        with S() as db:
+            return [dict(r._mapping) for r in db.execute(text("SELECT * FROM invite_code ORDER BY id")).all()]
+
+    def post(self, c, post_id=None, amount="1"):
+        return c.post("/api/invites", json={"amount_vsp": amount, "expires_days": 30, "permit": permit_for(amount), "post_id": post_id})
+
+    def test_a_post_id_the_column_cannot_hold_is_refused_before_anything_moves(self, chain, db_and_client):
+        _, c = db_and_client
+        for bad in (2 ** 63, 2 ** 53 + 1, 0, -1):
+            r = self.post(c, post_id=bad)
+            assert r.status_code == 400 and r.json()["detail"] == "post_id is not a valid post", (bad, r.text)
+        assert chain.pulls == [] and self.rows(db_and_client) == []
+        assert self.post(c, post_id=2 ** 53).status_code == 200 and self.post(c, post_id=1).status_code == 200
+
+    def test_valid_post_id(self):
+        assert invites.valid_post_id(None) and invites.valid_post_id(1) and invites.valid_post_id(2 ** 53)
+        assert not invites.valid_post_id(0) and not invites.valid_post_id(2 ** 53 + 1) and not invites.valid_post_id(True)
+
+    def test_if_the_row_cannot_be_written_nothing_is_pulled(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        first = issue(c)
+        monkeypatch.setattr(invites, "code_hash", lambda code: first["code_hash"])   # the INSERT will hit UNIQUE
+        with pytest.raises(Exception):
+            self.post(c)
+        assert len(chain.pulls) == 1                                                  # only the first one's
+        assert [r["status"] for r in self.rows(db_and_client)] == ["open"]
+
+    def test_the_row_is_open_only_after_the_pull_confirmed(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        seen = []
+        real = chain.escrow_pull
+        def pull(sponsor, amount_wei, permit):
+            seen.append([(r["status"], r["escrow_tx"]) for r in self.rows(db_and_client)])
+            return real(sponsor, amount_wei, permit)
+        monkeypatch.setattr(invites, "escrow_pull", pull)
+        d = issue(c)
+        assert seen == [[("pending", None)]]                                          # written first, without a hash
+        (row,) = self.rows(db_and_client)
+        assert row["status"] == "open" and row["escrow_tx"] == d["escrow_tx"]
+
+    def test_a_pull_that_fails_leaves_a_record_that_is_not_an_invitation(self, chain, db_and_client):
+        from fastapi import HTTPException
+        _, c = db_and_client
+        chain.fail_pull = HTTPException(502, "Escrow transfer reverted on-chain")
+        assert self.post(c).status_code == 502
+        (row,) = self.rows(db_and_client)
+        assert row["status"] == "failed" and row["escrow_tx"] is None and row["closed_at"] is not None
+        lst = c.get(f"/api/invites?sponsor={sponsor_account().address}").json()
+        assert lst["open"] == 0 and lst["invites"] == []                              # not listed
+        with db_and_client[0]() as db:
+            assert invites.open_count(db, sponsor_account().address.lower()) == 0      # not outstanding
+            assert invites.open_total_wei(db) == 0                                    # not owed by the escrow
+            assert invites._get_by_hash(db, row["code_hash"]) is None                 # not redeemable or revocable
+
+    def test_an_attempt_that_cost_gas_counts_toward_the_hourly_limit(self, chain, db_and_client, monkeypatch):
+        from fastapi import HTTPException
+        _, c = db_and_client
+        monkeypatch.setattr(invites, "INVITE_MAX_PER_HOUR", 2)
+        chain.fail_pull = HTTPException(502, "Escrow transfer reverted on-chain")
+        assert self.post(c).status_code == 502 and self.post(c).status_code == 502
+        chain.fail_pull = None
+        r = self.post(c)
+        assert r.status_code == 429 and "an hour" in r.json()["detail"]
+
+    def test_an_attempt_the_owner_never_signed_leaves_no_row(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        monkeypatch.setattr(invites, "INVITE_MAX_PER_HOUR", 2)
+        bad = {"amount_vsp": "1", "expires_days": 30, "permit": permit_for("1", spender="0x00000000000000000000000000000000000000ff")}
+        for _ in range(5):
+            assert c.post("/api/invites", json=bad).status_code == 400
+        assert self.rows(db_and_client) == []                                         # a stranger cannot use up a sponsor's limit
+        assert self.post(c).status_code == 200
+
+    def test_a_pull_sent_but_not_seen_keeps_its_hash(self, chain, db_and_client):
+        _, c = db_and_client
+        chain.fail_pull = invites.EscrowUnconfirmed("0x" + "ab" * 32)
+        r = self.post(c)
+        assert r.status_code == 502 and "sent but not confirmed" in r.json()["detail"]
+        (row,) = self.rows(db_and_client)
+        assert row["status"] == "unconfirmed" and row["escrow_tx"] == "0x" + "ab" * 32
+
+    def test_source_order(self):
+        src = (ROOT / "invites.py").read_text()
+        f = src[src.index("def invites_issue("):src.index('@router.get("/api/invites/peek")')]
+        assert f.index("valid_post_id(body.post_id)") < f.index("relay_gate()") < f.index("escrow_precheck(sponsor, amount_wei, body.permit)") \
+            < f.index("NULL, 'pending', :p)") < f.index("tx = escrow_pull(sponsor, amount_wei, body.permit)") < f.index("SET status = 'open'")
 
 
 class TestRedeem:

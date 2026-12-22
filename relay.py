@@ -50,6 +50,8 @@ from moderation import check_content
 from rate_limit import relay_rate_limit
 from relay_pause import refuse_if_paused as _refuse_if_paused  # patch_relay_pause
 from relay_guard import check_relay_request, GuardError, record_revert  # patch_f7rg_relay_guard_wirein
+import relay_guard  # patch_relay_permit_means
+import relay_permits  # patch_relay_permit_means
 
 logger = logging.getLogger(__name__)
 
@@ -409,8 +411,11 @@ def _check_duplicate_claim(calldata_hex, req_from, db):
 
 
 
-def _execute_permit(permit):
-    """Execute an EIP-2612 permit on behalf of the user. Relay pays gas."""
+_PERMIT_GAS_LIMIT = 120_000
+
+
+def _permit_call(permit):
+    """The token contract and the permit() arguments for this permit."""
     token_addr = Web3.to_checksum_address(permit.token)
     owner_addr = Web3.to_checksum_address(permit.owner)
     spender_addr = Web3.to_checksum_address(permit.spender)
@@ -433,17 +438,17 @@ def _execute_permit(permit):
         "type": "function",
     }]
     contract = w3.eth.contract(address=token_addr, abi=permit_abi)
-    relayer_addr = _relay_account.address  # patch_bundle10_relay_key_separation: relay/gas-payer = dedicated relay EOA, not MM
+    return contract, (owner_addr, spender_addr, value, permit.deadline, permit.v, r_bytes, s_bytes)
 
-    # Debug: log permit details
-    logger.info("Executing permit: token=%s owner=%s spender=%s value=%d deadline=%d v=%d",
-        token_addr[:10], owner_addr[:10], spender_addr[:10], value, permit.deadline, permit.v)
 
-    # Static call to catch revert reason before spending gas
+def _permit_static_check(permit) -> None:
+    """Would this permit be accepted by the token right now? A free call; raises 400 when it would revert (a bad
+    signature, a used nonce, an expired deadline). patch_invite_row_first: callable by itself, so a caller can
+    prove the owner signed before it records anything against that owner."""
+    contract, args = _permit_call(permit)
+    token_addr, owner_addr = contract.address, args[0]
     try:
-        contract.functions.permit(
-            owner_addr, spender_addr, value, permit.deadline, permit.v, r_bytes, s_bytes,
-        ).call({"from": relayer_addr})
+        contract.functions.permit(*args).call({"from": _relay_account.address})
     except Exception as static_err:
         logger.warning("Permit static call failed: %s", static_err)
         try:
@@ -454,9 +459,22 @@ def _execute_permit(permit):
             pass
         raise HTTPException(400, f"Permit would revert: {str(static_err)[:300]}")
 
-    tx = contract.functions.permit(
-        owner_addr, spender_addr, value, permit.deadline, permit.v, r_bytes, s_bytes,
-    ).build_transaction({"from": relayer_addr, "gas": 120_000})
+
+def _execute_permit(permit):
+    """Execute an EIP-2612 permit on behalf of the user. Relay pays gas."""
+    contract, args = _permit_call(permit)
+    owner_addr, spender_addr, value = args[0], args[1], args[2]
+    token_addr = contract.address
+    relayer_addr = _relay_account.address  # patch_bundle10_relay_key_separation: relay/gas-payer = dedicated relay EOA, not MM
+
+    # Debug: log permit details
+    logger.info("Executing permit: token=%s owner=%s spender=%s value=%d deadline=%d v=%d",
+        token_addr[:10], owner_addr[:10], spender_addr[:10], value, permit.deadline, permit.v)
+
+    # Static call to catch revert reason before spending gas
+    _permit_static_check(permit)
+
+    tx = contract.functions.permit(*args).build_transaction({"from": relayer_addr, "gas": _PERMIT_GAS_LIMIT})
 
     tx_hash = sign_and_send(tx)
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=30)
@@ -469,6 +487,58 @@ def _execute_permit(permit):
         raise HTTPException(400, "Permit transaction reverted on-chain")
     logger.info("Permit executed: token=%s owner=%s spender=%s tx=%s",
                 permit.token[:10], permit.owner[:10], permit.spender[:10], tx_hash)
+
+
+def _vsp_reads():
+    return w3.eth.contract(address=Web3.to_checksum_address(VSP_ADDRESS), abi=_VSP_FEE_ABI)
+
+
+def _held_on_post(user: str, calldata_hex: str) -> int:
+    """The wallet's stake on the post a staking call names (0 for any other call)."""
+    post_id = relay_permits.post_id_of(calldata_hex)
+    return relay_guard._get_post_stake(user, post_id) if post_id is not None else 0
+
+
+def _permits_to_send(body, calldata_hex: str) -> list:
+    """patch_relay_permit_means: the permits the relay will pay for, in order — only those that raise an
+    allowance, and only for a wallet with the means to do what it asks (see relay_permits). Raises 400 for a
+    wallet that has neither VSP nor a stake to reduce."""
+    vsp = _vsp_reads()
+    owner = Web3.to_checksum_address(body.request.from_)
+    wanted = []
+    for name in ("permit", "fee_permit"):
+        permit = getattr(body, name, None)
+        if permit is None:
+            continue
+        try:
+            value = int(permit.value)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Permit value is not a number")
+        current = int(vsp.functions.allowance(owner, Web3.to_checksum_address(permit.spender)).call())
+        if relay_permits.raises_allowance(current, value):
+            wanted.append((name, permit))
+        else:
+            logger.info("%s not sent for %s: allowance %d already covers %d", name, owner[:10], current, value)
+    if wanted:
+        balance = int(vsp.functions.balanceOf(owner).call())
+        held = _held_on_post(owner, calldata_hex) if balance == 0 else 0
+        if not relay_permits.has_means(balance, held):
+            raise HTTPException(400, "This wallet holds no VSP and has no stake on this post, so there is nothing "
+                                     "a permit could be used for.")
+    return wanted
+
+
+def _permit_gas_units(count: int) -> int:
+    from config import RELAY_FEE_PERMIT_GAS
+    return relay_permits.permit_gas_units(count, _PERMIT_GAS_LIMIT, RELAY_FEE_PERMIT_GAS)
+
+
+def _collect_gas_billed() -> int:
+    """patch_relay_permit_means: the collection call the relay will really make — FeeCollector.collect once the
+    contract is the collector (its own, larger gas limit), the plain transferFrom before that."""
+    from config import RELAY_FEE_COLLECT_GAS, RELAY_FEE_COLLECT_GAS_CONTRACT, FEE_COLLECTOR_ADDRESS
+    limit = int(RELAY_FEE_COLLECT_GAS_CONTRACT) if FEE_COLLECTOR_ADDRESS else int(RELAY_FEE_COLLECT_GAS)
+    return _billed_gas(limit, limit)
 
 
 def _moderate_claim(calldata_hex: str) -> None:
@@ -540,15 +610,18 @@ def _gas_price_wei() -> int:
     if RELAY_FEE_GAS_PRICE_OVERRIDE_WEI:
         return int(RELAY_FEE_GAS_PRICE_OVERRIDE_WEI)
     try:
-        base_fee = int(w3.eth.get_block("latest").baseFeePerGas)
-        priority = int(w3.eth.max_priority_fee) * 150 // 100
-        price = base_fee + priority
+        # patch_relay_permit_means: tx_signer pays max(1.5 x suggested, TX_PRIORITY_FLOOR); the quote left the
+        # floor out, so at a low base fee the relay paid more per gas than it quoted (report of 2026-12-16)
+        from tx_signer import TX_PRIORITY_FLOOR_WEI
+        price = relay_permits.quoted_gas_price_wei(int(w3.eth.get_block("latest").baseFeePerGas),
+                                                   int(w3.eth.max_priority_fee), TX_PRIORITY_FLOOR_WEI)
         if price > 0:
             return price
     except Exception:
         pass
     try:
-        return int(w3.eth.gas_price) * 120 // 100
+        from tx_signer import TX_PRIORITY_FLOOR_WEI
+        return relay_permits.quoted_legacy_gas_price_wei(int(w3.eth.gas_price), TX_PRIORITY_FLOOR_WEI)
     except Exception as e:
         raise HTTPException(503, f"gas price unavailable: {e}")
 
@@ -573,6 +646,31 @@ async def fee_policy():
         "cap_vsp": RELAY_FEE_CAP_VSP,
         "basis": "gas",  # fee = relay gas cost in VSP x (1 + markup); no floor, no percentage of value
     }
+
+
+def _permits_expected(db, from_addr: str, to: str, calldata_hex: str, fee_total_vsp: float) -> int:
+    """How many permits the relay will send for this wallet and call: one when the target's allowance does not
+    cover what the action takes, one when the collector's does not cover the fee. Best effort — a read that
+    fails counts as none, and the relay's own charge never exceeds what was displayed."""
+    try:
+        owner = Web3.to_checksum_address(from_addr)
+        vsp = _vsp_reads()
+        n = 0
+        pull = relay_permits.action_pull_wei(calldata_hex, _held_on_post(owner, calldata_hex), relay_guard.POSTING_FEE_WEI)
+        if pull > 0 and int(vsp.functions.allowance(owner, Web3.to_checksum_address(to)).call()) < pull:
+            n += 1
+        fee_wei = int(round(float(fee_total_vsp) * 1e18))
+        if fee_wei > 0 and not is_fee_exempt(db, owner):
+            from fee_collector import fee_allowance_wei
+            have = fee_allowance_wei(
+                lambda u, s: vsp.functions.allowance(Web3.to_checksum_address(u), Web3.to_checksum_address(s)).call(),
+                owner, _collector_address(), _relay_account.address, fee_wei)
+            if have < fee_wei:
+                n += 1
+        return n
+    except Exception:
+        logger.debug("permits_expected: read failed, quoting without permits", exc_info=True)
+        return 0
 
 
 @router.get("/api/relay/estimate-fee")
@@ -605,8 +703,14 @@ async def estimate_fee(to: str, calldata: str, from_: str | None = Query(None, a
     from config import RELAY_OUTER_GAS_OVERHEAD, RELAY_REQUEST_GAS_MARGIN, RELAY_REQUEST_GAS_MIN
     gas_suggest = max(int(inner_gas * RELAY_REQUEST_GAS_MARGIN), RELAY_REQUEST_GAS_MIN)
     outer_limit = gas_suggest + RELAY_OUTER_GAS_OVERHEAD
-    gas_units = _billed_gas(outer_limit, inner_gas + RELAY_FEE_FORWARD_OVERHEAD_GAS) + _billed_gas(RELAY_FEE_COLLECT_GAS, RELAY_FEE_COLLECT_GAS)
+    gas_units = _billed_gas(outer_limit, inner_gas + RELAY_FEE_FORWARD_OVERHEAD_GAS) + _collect_gas_billed()
     q = _quote_or_503(gas_units, onchain)
+    # patch_relay_permit_means: the quote now includes the permits the relay will have to send for this wallet
+    # (the action's allowance, the fee's allowance), judged the way the relay will judge them.
+    permits_expected = _permits_expected(db, from_, to, calldata_hex, q["fee_total_vsp"]) if from_ else 0
+    if permits_expected:
+        q = _quote_or_503(gas_units + _permit_gas_units(permits_expected), onchain)
+    q["permits_expected"] = permits_expected
     q.update({"action_type": action_type, "collector": _collector_address(), "valid_for_sec": 120,
               "gas_estimated": estimated, "gas_suggest": gas_suggest, "outer_limit": outer_limit})
     # back-compat keys the old client read
@@ -748,15 +852,20 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         _moderate_claim(calldata_hex)  # Content moderation gate
 
         # Permits (gasless pre-grant of allowances)
-        if body.permit:
-            _execute_permit(body.permit)
-
-        if body.fee_permit:
-            try:
-                _execute_permit(body.fee_permit)
-                logger.info("Fee permit executed for %s", req.from_[:10])
-            except Exception as e:
-                logger.warning("Fee permit skipped (non-fatal): %s", e)
+        # patch_relay_permit_means: only a permit that raises an allowance is sent, and only for a wallet that
+        # could go on to succeed; `permits_paid` counts what the relay paid for in this request.
+        permits_paid = 0
+        for _name, _permit in _permits_to_send(body, calldata_hex):
+            if _name == "permit":
+                _execute_permit(_permit)
+                permits_paid += 1
+            else:
+                try:
+                    _execute_permit(_permit)
+                    permits_paid += 1
+                    logger.info("Fee permit executed for %s", req.from_[:10])
+                except Exception as e:
+                    logger.warning("Fee permit skipped (non-fatal): %s", e)
 
         # patch_bundle06_relay_flow_verify_failclosed: any exception from verify() now
         # raises 400. Previously, exception messages lacking 'invalid' or
@@ -803,6 +912,8 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
                             logger.info("Pre-flight: SettleFirst(%d) — keeper one-hop repair started", pid)
                     except Exception as rep_err:
                         logger.warning("Pre-flight: SettleFirst repair not started: %s", rep_err)
+                if permits_paid:
+                    record_revert(req.from_)  # patch_relay_permit_means: the relay paid for a permit and got nothing
                 raise HTTPException(400, reason)
 
         # patch_relay_gas_fee: the relay's own gas-indexed quote, recomputed here with the
@@ -824,11 +935,14 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         except ExecuteWouldRevert as e:
             reason = _decode_revert_reason(e.cause)
             logger.info("execute would revert (from=%s to=%s): %s", req.from_, req.to, reason)
+            if permits_paid:
+                record_revert(req.from_)  # patch_relay_permit_means
             raise HTTPException(400, f"This request would fail on chain and was not sent: {reason}")
         # patch_relay_gas_fee_4: the outer limit is the signed request gas + a fixed overhead (the Forwarder must be
         # able to forward the full signed gas); the chain bills max(used, limit / 2) — quote exactly that.
         outer_limit = int(req.gas) + RELAY_OUTER_GAS_OVERHEAD
-        quote = _quote_or_503(_billed_gas(outer_limit, exec_gas) + _billed_gas(RELAY_FEE_COLLECT_GAS, RELAY_FEE_COLLECT_GAS), onchain_fee_vsp)
+        _base_units = _billed_gas(outer_limit, exec_gas) + _collect_gas_billed()
+        quote = _quote_or_503(_base_units, onchain_fee_vsp)
         # patch_relay_fee_quote_floor: one function decides the charge (fee_calculator.relay_charge) — the displayed
         # total caps it, a negative or non-finite one is refused, and neither figure can go below zero.
         from fee_calculator import FeeQuoteRejected, relay_charge
@@ -839,6 +953,12 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
                                                          quote_is_ours=_quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp))
         except FeeQuoteRejected as fq_err:
             raise HTTPException(400, str(fq_err))
+        if permits_paid:
+            # patch_relay_permit_means: the permits were relay transactions too. Their gas is added only as far as
+            # the displayed total allows, so it never refuses a request the line above accepted.
+            _full = _quote_or_503(_base_units + _permit_gas_units(permits_paid), onchain_fee_vsp)
+            fee_total_vsp, fee_charge_vsp = relay_permits.with_permit_cost(
+                fee_total_vsp, fee_charge_vsp, _full["fee_total_vsp"], body.fee_quote_vsp, _is_exempt)
         fee_charge_wei = int(round(fee_charge_vsp * 1e18))
 
         vsp_c = w3.eth.contract(
@@ -849,6 +969,17 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
             raise HTTPException(400,
                 f'Insufficient VSP for relay fee: need {need_wei / 1e18:.4f} VSP, '
                 f'have {user_balance / 1e18:.4f}')
+        # patch_relay_permit_means: the fee is collected AFTER the action, from what the action leaves. The check
+        # above counted the fee alone, so a stake of nearly the whole balance passed it and left less than the
+        # fee behind (report of 2026-12-16). Count what the action itself takes as well.
+        if need_wei > 0:
+            _pull_wei = relay_permits.action_pull_wei(calldata_hex, _held_on_post(user_addr, calldata_hex),
+                                                      relay_guard.POSTING_FEE_WEI)
+            if user_balance < need_wei + _pull_wei:
+                raise HTTPException(400,
+                    f'Insufficient VSP for this action and its relay fee: the action takes {_pull_wei / 1e18:.4f} VSP '
+                    f'and the fee is {need_wei / 1e18:.4f} VSP; you have {user_balance / 1e18:.4f}. '
+                    f'Reduce the amount by the fee.')
         if onchain_fee_wei > 0:  # transition: the Forwarder still pulls its own fee
             fwd_allowance = vsp_c.functions.allowance(
                 user_addr, Web3.to_checksum_address(FORWARDER_ADDRESS)).call()
