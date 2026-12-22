@@ -63,6 +63,18 @@ def _bools_match(a, b) -> bool:
     return bool(a) == bool(b)
 
 
+def awaiting_settlement(last_snapshot_epoch: int, now_ts: int, epoch_sec: int) -> bool:
+    """patch_audit_settled_only: has this post not been settled in the current epoch?
+
+    The chain's totals and score are LIVE figures: for a post that has not been settled this epoch they
+    already include the growth its next settlement will book, so they differ from the last settled
+    values — which is what chain_post holds — by design. The keeper settles within a daily budget and
+    leaves some posts for a later day; comparing those reported every one of them as drift, every six
+    minutes, all day (prod, 2026-12-22: 28 posts, none of them wrong). They are compared again once
+    they are settled."""
+    return int(last_snapshot_epoch) < int(now_ts) // int(epoch_sec)
+
+
 # ── Per-post audit ────────────────────────────────────────────────
 
 def _audit_one_post(db: Session, post_id: int) -> int:
@@ -100,6 +112,13 @@ def _audit_one_post(db: Session, post_id: int) -> int:
             address=Web3.to_checksum_address(SCORE_ENGINE_ADDRESS),
             abi=_load_abi("ScoreEngine"))
 
+        # patch_audit_settled_only: a post waiting for its settlement is not drift (see awaiting_settlement)
+        import os as _os
+        _last = int(se.functions.getLastSnapshotEpoch(post_id).call())
+        _now = int(w3.eth.get_block("latest").timestamp)
+        if awaiting_settlement(_last, _now, int(_os.getenv("KEEPER_EPOCH_SEC", "86400"))):
+            logger.debug("audit: post %d awaits settlement (last epoch %d) — compared after it settles", post_id, _last)
+            return 0
         support_wei, challenge_wei = se.functions.getPostTotals(post_id).call()
         chain_support = support_wei / 1e18
         chain_challenge = challenge_wei / 1e18

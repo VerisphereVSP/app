@@ -32,6 +32,13 @@ _KNOWN_ERRORS = {
     # settleSelf, which the StakeEngine folds into SettleFirst; direct callers see them as-is
     "bf474a94": "This post's evidence is waiting for the network's settlement pass — please retry in a moment",
     "b9c03aea": "This post has not been seeded since the upgrade — please retry in a moment",
+    # patch_upgrade_2026_errors: the errors the December 2026 contracts add. Harmless before the upgrade:
+    # the old contracts never return these selectors.
+    "f2e575c1": "The claim contains a character that cannot be seen (or a space other than an ordinary one) — "
+                "retype the text, or paste it as plain text",
+    "5e28a4ca": "This link is not stronger than the weakest link the claim already counts",
+    "23f12c29": "This link is already counted",
+    "7df7c5a3": "That post is not a link",
 }
 
 SETTLE_FIRST_SELECTOR = "1e6049a5"  # SettleFirst(uint256 postId)

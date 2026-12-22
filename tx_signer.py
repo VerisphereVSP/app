@@ -210,7 +210,7 @@ def _address_lock(address) -> "threading.Lock":
 
 
 def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
-                       logger=None, label="sign_and_send", on_timeout="return"):
+                       logger=None, label="sign_and_send", on_timeout="return", priority_floor_wei=None):
     """Return a sign_and_send(tx) bound to `account` / `w3` with the given receipt
     timeout and gas-estimate-failure policy.
 
@@ -228,6 +228,8 @@ def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
     if on_timeout not in ("return", "raise"):
         raise ValueError(f"on_timeout must be 'return' or 'raise', got {on_timeout!r}")
     log = logger or _module_logger
+    # patch_keeper_evidence_first: a signer may carry its own tip floor (the keeper's); None = the shared one
+    floor = TX_PRIORITY_FLOOR_WEI if priority_floor_wei is None else max(0, int(priority_floor_wei))
 
     def sign_and_send(tx: dict) -> str:
         tx = dict(tx)
@@ -238,13 +240,13 @@ def make_sign_and_send(*, account, w3, receipt_timeout, gas_estimate_fallback,
         try:
             base_fee = w3.eth.get_block("latest").baseFeePerGas
             # patch_tx_fee_headroom: priority floored, ceiling = 2x base + priority
-            priority = max(w3.eth.max_priority_fee * 150 // 100, TX_PRIORITY_FLOOR_WEI)
+            priority = max(w3.eth.max_priority_fee * 150 // 100, floor)
             tx["type"] = 2
             tx["maxFeePerGas"] = TX_BASE_FEE_HEADROOM * base_fee + priority
             tx["maxPriorityFeePerGas"] = priority
         except Exception:
             gp = w3.eth.gas_price
-            tx["gasPrice"] = max(gp * 120 // 100, gp + TX_PRIORITY_FLOOR_WEI)  # patch_tx_fee_headroom
+            tx["gasPrice"] = max(gp * 120 // 100, gp + floor)  # patch_tx_fee_headroom
 
         # patch_nonce_lock: one transaction at a time per signing address, from the nonce read to the broadcast.
         # Two requests in flight (relay and invitations share this address) could both read nonce N; one landed

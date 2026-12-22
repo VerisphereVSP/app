@@ -151,6 +151,82 @@ def _load_links(db) -> list[tuple[int, int, int]]:
         T("SELECT from_post_id, to_post_id, link_post_id FROM chain_link")).fetchall()]
 
 
+def _recorded(i) -> int:
+    return i[2] if (i is not None and len(i) > 2) else 0
+
+
+def _has(i) -> bool:
+    """Stake now, stake at the last settlement, or a weight on record. Unreadable counts as yes."""
+    return True if i is None else (i[0] > 0 or i[1] > 0 or _recorded(i) > 0)
+
+
+def _core(i, threshold) -> bool:
+    if i is None:
+        return True
+    if not threshold or threshold <= 0:
+        return i[0] > 0 or i[1] > 0
+    return i[0] >= threshold or i[1] >= threshold
+
+
+def _overstated(i, threshold) -> bool:
+    """The snapshot records an active weight; the stake is below it and no longer active."""
+    if i is None or _core(i, threshold):
+        return False
+    r = _recorded(i)
+    return r > max(i[0], i[1]) and (r >= threshold if threshold and threshold > 0 else True)
+
+
+def receiving(links, info) -> set:
+    """patch_keeper_evidence_first: the claims that receive evidence — the target of a link that has
+    stake (or a weight on record) from a parent that has. These are the posts whose payment depends
+    on being settled every epoch: evidence recorded when a window opens is paid for one epoch of it,
+    so a claim settled every third day is paid on a third of its evidence."""
+    return {child for parent, child, link in links if _has(info.get(parent)) and _has(info.get(link))}
+
+
+def allocate(daily, units, forced, links, info, threshold, cost, budget_wei, spent_wei):
+    """patch_keeper_evidence_first: which posts this pass settles, within the day's budget. Pure.
+
+    `cost(post)` is the estimated cost of settling one post; `budget_wei` <= 0 means no ceiling.
+    Order of claim on the budget:
+      0. posts `forced` by age — always, even beyond the budget (unchanged);
+      1. posts whose record overstates their stake, each with the evidence one hop behind it
+         (unchanged: they head `daily`);
+      2. every claim that receives evidence, BY ITSELF — so each of them is settled every epoch
+         even when the budget cannot also refresh the parents and links behind it. A parent settled
+         less often can only under-state what it passes (its recorded sides are capped by what
+         stands on them now), never over-state it;
+      3. everything due, in `daily` order, each with the evidence one hop behind it (as before).
+    With room for everything the result is what it was before: every due post.
+
+    Returns (chosen, deferred, planned_wei): `deferred` are the due posts left for a later epoch."""
+    chosen = set(forced)
+    planned = spent_wei + sum(cost(p) for p in forced)
+
+    def take(posts) -> bool:
+        nonlocal planned
+        new = [u for u in posts if u not in chosen]
+        c = sum(cost(u) for u in new)
+        if budget_wei <= 0 or planned + c <= budget_wei:
+            chosen.update(new)
+            planned += c
+            return True
+        return False
+
+    for t in daily:
+        if _overstated(info.get(t), threshold):
+            take(units[t])
+    fed = receiving(links, info)
+    for t in daily:
+        if t in fed:
+            take([t])
+    deferred = []
+    for t in daily:
+        if not take(units[t]) and t not in chosen:
+            deferred.append(t)
+    return chosen, deferred, planned
+
+
 # ── patch_keeper_budget: which posts a pass settles ─────────────────────────────────────────
 def plan_pass(order, links, last, info, threshold, epoch, max_age):
     """Pure planning. `order` = every post in keeper order; `links` = (parent, child, link);
@@ -170,29 +246,14 @@ def plan_pass(order, links, last, info, threshold, epoch, max_age):
     keeper_standing: a post whose snapshot still records an active weight that its stake no
     longer backs is due and goes first — until it is settled the claims it links to keep
     reading that record."""
-    def recorded(p):
-        i = info.get(p)
-        return i[2] if (i is not None and len(i) > 2) else 0
-
     def has(p):
-        i = info.get(p)
-        return True if i is None else (i[0] > 0 or i[1] > 0 or recorded(p) > 0)
+        return _has(info.get(p))
 
     def core(p):
-        i = info.get(p)
-        if i is None:
-            return True
-        if not threshold or threshold <= 0:
-            return i[0] > 0 or i[1] > 0
-        return i[0] >= threshold or i[1] >= threshold
+        return _core(info.get(p), threshold)
 
     def overstated(p):
-        """The snapshot records an active weight; the stake is below it and no longer active."""
-        i = info.get(p)
-        if i is None or core(p):
-            return False
-        r = recorded(p)
-        return r > max(i[0], i[1]) and (r >= threshold if threshold and threshold > 0 else True)
+        return _overstated(info.get(p), threshold)
 
     due = {p for p in order if core(p) or overstated(p)}
     changed = True
@@ -268,9 +329,12 @@ def _stake_info(engine, pid, score=None, threshold=None):
 def _gas_price_wei(w3) -> int:
     """What a send is expected to pay per gas: base fee + the signer's priority (tx_signer)."""
     try:
+        import smax_keeper as _sk
         from tx_signer import TX_PRIORITY_FLOOR_WEI
+        # patch_keeper_evidence_first: the keeper's own tip floor when it has one (what its signer will pay)
+        floor = int(getattr(_sk, "KEEPER_PRIORITY_FLOOR_WEI", TX_PRIORITY_FLOOR_WEI))
         base = int(w3.eth.get_block("latest").baseFeePerGas)
-        return base + max(int(w3.eth.max_priority_fee) * 150 // 100, int(TX_PRIORITY_FLOOR_WEI))
+        return base + max(int(w3.eth.max_priority_fee) * 150 // 100, floor)
     except Exception:
         try:
             return int(w3.eth.gas_price)
@@ -388,22 +452,11 @@ def poll_once(db_session_factory) -> None:
         return est[pid]
 
     spent = _spent_wei(db_session_factory, current_epoch)
-    chosen = set(forced)
-    planned = spent + sum(cost(p) for p in forced)
-    if BUDGET_WEI > 0 and forced and planned > BUDGET_WEI:
+    if BUDGET_WEI > 0 and forced and spent + sum(cost(p) for p in forced) > BUDGET_WEI:
         logger.warning("settle_keeper: %d posts are %d+ epochs behind — settled beyond the %.4f AVAX budget",
                        len(forced), MAX_AGE_EPOCHS, BUDGET_WEI / 10**18)
-    deferred = []
-    for t in daily:
-        if t in chosen:
-            continue
-        new = [u for u in units[t] if u not in chosen]
-        c = sum(cost(u) for u in new)
-        if BUDGET_WEI <= 0 or planned + c <= BUDGET_WEI:
-            chosen.update(new)
-            planned += c
-        else:
-            deferred.append(t)
+    # patch_keeper_evidence_first: claims that receive evidence are settled every epoch, ahead of the rest
+    chosen, deferred, _planned = allocate(daily, units, forced, links, info, threshold, cost, BUDGET_WEI, spent)
     todo = [pid for pid in order if pid in chosen and last[pid] < current_epoch]
     _stats["deferred"], _stats["idle"] = len(deferred), len(idle)
     logger.info("settle_keeper: epoch %d pass — %d/%d posts to settle (keeper order: claims, links, children); "
@@ -418,7 +471,7 @@ def poll_once(db_session_factory) -> None:
             if engine.functions.getLastSnapshotEpoch(pid).call() >= current_epoch:
                 logger.info("settle_keeper: post=%d already at epoch %d — skipped", pid, current_epoch)
                 continue
-            if BUDGET_WEI > 0 and pid not in forced and spent + cost(pid) > BUDGET_WEI:
+            if BUDGET_WEI > 0 and pid not in forced and spent + cost(pid) > BUDGET_WEI:  # noqa: E501
                 deferred.append(pid)  # sends ran dearer than estimated: stop short of the ceiling
                 logger.info("settle_keeper: post=%d deferred — the budget is spent", pid)
                 continue
