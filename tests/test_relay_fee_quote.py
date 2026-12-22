@@ -211,4 +211,7 @@ class TestWiring:
         assigns = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign))
                    for t in (n.targets if isinstance(n, ast.Assign) else [n.target])
                    for name in ast.walk(t) if isinstance(name, ast.Name) and name.id == "fee_charge_vsp"]
-        assert len(assigns) == 1
+        # patch_relay_permit_means: one more, and only one — the permits' share, added by relay_permits.with_permit_cost
+        # to the charge relay_charge settled (it can only fill room the displayed total leaves)
+        assert len(assigns) == 2
+        assert self.SRC.count("fee_total_vsp, fee_charge_vsp = relay_permits.with_permit_cost(") == 1

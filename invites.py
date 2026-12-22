@@ -139,16 +139,48 @@ def _token():
     return w3.eth.contract(address=Web3.to_checksum_address(VSP_TOKEN_ADDRESS), abi=_ERC20_ABI)
 
 
-def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
-    """permit(sponsor → escrow) then transferFrom(sponsor, escrow, amount). Returns the transferFrom tx hash."""
-    from web3 import Web3
-    from relay import _constrain_permit, _execute_permit
-    from relay_wallet import w3, account, sign_and_send
+class EscrowUnconfirmed(HTTPException):
+    """patch_invite_row_first: the pull was SENT and its outcome was not seen. Carries the hash, so the row
+    that was written before the pull can keep it for reconciliation."""
+
+    def __init__(self, tx_hash: str):
+        super().__init__(502, f"The escrow transfer was sent but not confirmed (tx {tx_hash}). No invitation was "
+                              "created. If the VSP left your wallet, contact support with this hash.")
+        self.tx_hash = tx_hash
+
+
+# patch_invite_row_first: rows that never became an invitation. They exist so that a pull is never made without a
+# row (report of 2026-12-16: VSP reached escrow, the INSERT then failed, and nothing recorded it), and so that an
+# attempt that cost the relay gas counts toward the sponsor's hourly limit. No reader treats them as invitations.
+NOT_AN_INVITATION = ("pending", "failed", "unconfirmed")
+POST_ID_MAX = 2 ** 53  # far above any real post id, far below what the column holds
+
+
+def valid_post_id(post_id) -> bool:
+    return post_id is None or (isinstance(post_id, int) and not isinstance(post_id, bool) and 1 <= post_id <= POST_ID_MAX)
+
+
+def escrow_precheck(sponsor: str, amount_wei: int, permit) -> None:
+    """patch_invite_row_first: everything that can be known about the permit without spending gas — it is for the
+    VSP token, from this sponsor, to the escrow, for enough, and the token would accept it now (so the sponsor
+    really signed it). Run before the attempt is recorded: an attempt naming a wallet that did not sign leaves
+    no row and does not count against that wallet's hourly limit."""
+    from relay import _constrain_permit, _permit_static_check
+    from relay_wallet import account
     _constrain_permit(permit, sponsor)
     if (permit.spender or "").lower() != account.address.lower():
         raise HTTPException(400, "Permit spender must be the escrow address")
     if int(permit.value) < amount_wei:
         raise HTTPException(400, "Permit value is below the invitation amount")
+    _permit_static_check(permit)
+
+
+def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
+    """permit(sponsor → escrow) then transferFrom(sponsor, escrow, amount). Returns the transferFrom tx hash."""
+    from web3 import Web3
+    from relay import _execute_permit
+    from relay_wallet import w3, account, sign_and_send
+    escrow_precheck(sponsor, amount_wei, permit)
     _execute_permit(permit)
     tx = _token().functions.transferFrom(Web3.to_checksum_address(sponsor), account.address, amount_wei) \
         .build_transaction({"from": account.address, "gas": 120_000})
@@ -161,8 +193,7 @@ def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
         # so if it lands the sponsor's VSP sits in escrow with no code: log it for a manual refund.
         logger.error("invite escrow pull %s from %s (%d wei) sent but UNCONFIRMED — no invitation created; "
                      "refund by hand if it landed: %s", h, sponsor, amount_wei, e)
-        raise HTTPException(502, f"The escrow transfer was sent but not confirmed (tx {h}). No invitation was "
-                                 "created. If the VSP left your wallet, contact support with this hash.")
+        raise EscrowUnconfirmed(h)
     _record_spend(receipt, tx)  # patch_invite_metered
     if receipt.status == 0:
         raise HTTPException(502, "Escrow transfer reverted on-chain")
@@ -246,7 +277,9 @@ def _row(r) -> dict:
 
 
 def _get_by_hash(db: Session, h: str):
-    r = db.execute(sql_text("SELECT * FROM invite_code WHERE code_hash = :h"), {"h": h}).first()
+    # patch_invite_row_first: an attempt that never became an invitation is not one
+    r = db.execute(sql_text("SELECT * FROM invite_code WHERE code_hash = :h AND status NOT IN ('pending', 'failed', 'unconfirmed')"),
+                   {"h": h}).first()
     return _row(r) if r else None
 
 
@@ -383,6 +416,16 @@ def invites_config():
             "newcomers_only": INVITE_NEWCOMERS_ONLY}
 
 
+def _close_attempt(db: Session, h: str, status: str, tx_hash) -> None:
+    try:
+        db.execute(sql_text("UPDATE invite_code SET status = :st, escrow_tx = :tx, closed_at = :now "
+                            "WHERE code_hash = :h AND status = 'pending'"), {"st": status, "tx": tx_hash, "now": _now(), "h": h})
+        db.commit()
+    except Exception:
+        logger.error("invites: could not mark attempt %s as %s", h[:12], status, exc_info=True)
+        db.rollback()
+
+
 @router.post("/api/invites")
 def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
     try:
@@ -396,6 +439,8 @@ def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
     sponsor = (body.permit.owner or "").lower()
     if not _is_address(sponsor):
         raise HTTPException(400, "Permit owner must be an address")
+    if not valid_post_id(body.post_id):  # patch_invite_row_first: refused before anything is spent or moved
+        raise HTTPException(400, "post_id is not a valid post")
     if open_count(db, sponsor) >= INVITE_MAX_OUTSTANDING:
         raise HTTPException(429, f"You already have {INVITE_MAX_OUTSTANDING} open invitations; revoke or wait for some to be redeemed")
     # patch_invite_metered: issuing spends relay gas and pays no fee — it stops when the relay is paused or over budget,
@@ -414,14 +459,28 @@ def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
         raise HTTPException(503, "Could not read your VSP balance right now; try again in a moment")
     if held < amount_wei:
         raise HTTPException(400, f"You hold {_vsp(held)} VSP; the invitation needs {_vsp(amount_wei)}")
-    tx = escrow_pull(sponsor, amount_wei, body.permit)
+    # patch_invite_row_first: the row is written BEFORE the sponsor's VSP moves, as 'pending', and becomes 'open'
+    # only once the pull has confirmed. If the row cannot be written, nothing is pulled. If the pull fails, the row
+    # stays as a record ('failed', or 'unconfirmed' with the hash when the transfer was sent and not seen).
+    escrow_precheck(sponsor, amount_wei, body.permit)
     code = new_code()
     h = code_hash(code)
     expires = _now() + timedelta(days=body.expires_days)
     db.execute(sql_text(
         "INSERT INTO invite_code (code_hash, sponsor, amount_wei, created_at, expires_at, escrow_tx, status, post_id) "
-        "VALUES (:h, :s, :a, :c, :e, :tx, 'open', :p)"),
-        {"h": h, "s": sponsor, "a": str(amount_wei), "c": _now(), "e": expires, "tx": tx, "p": body.post_id})
+        "VALUES (:h, :s, :a, :c, :e, NULL, 'pending', :p)"),
+        {"h": h, "s": sponsor, "a": str(amount_wei), "c": _now(), "e": expires, "p": body.post_id})
+    db.commit()
+    try:
+        tx = escrow_pull(sponsor, amount_wei, body.permit)
+    except EscrowUnconfirmed as e:
+        _close_attempt(db, h, "unconfirmed", e.tx_hash)
+        raise
+    except Exception:
+        _close_attempt(db, h, "failed", None)
+        raise
+    db.execute(sql_text("UPDATE invite_code SET status = 'open', escrow_tx = :tx WHERE code_hash = :h AND status = 'pending'"),
+               {"tx": tx, "h": h})
     db.commit()
     _tx_log(db, tx, sponsor, "invite_escrow", amount)
     funnel_count(db, "invite_issued")  # patch_funnel
@@ -522,7 +581,9 @@ def invites_list(sponsor: str = Query(...), db: Session = Depends(get_db)):
     if not _is_address(s):
         raise HTTPException(400, "sponsor must be a wallet address")
     expire_due(db)
-    rows = db.execute(sql_text("SELECT * FROM invite_code WHERE sponsor = :s ORDER BY created_at DESC LIMIT 200"), {"s": s}).all()
+    # patch_invite_row_first: attempts that never became an invitation are not listed
+    rows = db.execute(sql_text("SELECT * FROM invite_code WHERE sponsor = :s AND status NOT IN ('pending', 'failed', 'unconfirmed') "
+                               "ORDER BY created_at DESC LIMIT 200"), {"s": s}).all()
     out = []
     for r in rows:
         d = _row(r)

@@ -48,6 +48,7 @@ SEL_CREATE_CLAIM = "84c08ed3"  # createClaim(string)
 SEL_CREATE_LINK  = "b6f0b787"  # createLink(uint256,uint256,bool)
 SEL_STAKE        = "f99b7d75"  # stake(uint256,uint8,uint256)
 SEL_WITHDRAW     = "34a33867"  # withdraw(uint256,uint8,uint256,bool)
+SEL_SET_STAKE    = "b1cf8aac"  # setStake(uint256,int256) — what the app sends today (patch_relay_permit_means)
 
 # ── Minimal ABIs for view calls ───────────────────────────────
 
@@ -65,6 +66,18 @@ ERC20_ALLOWANCE_ABI = [{
         {"name": "spender", "type": "address"},
     ],
     "name": "allowance",
+    "outputs": [{"name": "", "type": "uint256"}],
+    "stateMutability": "view",
+    "type": "function",
+}]
+
+USER_STAKE_ABI = [{
+    "inputs": [
+        {"name": "user", "type": "address"},
+        {"name": "postId", "type": "uint256"},
+        {"name": "side", "type": "uint8"},
+    ],
+    "name": "getUserStake",
     "outputs": [{"name": "", "type": "uint256"}],
     "stateMutability": "view",
     "type": "function",
@@ -151,6 +164,24 @@ def _get_vsp_allowance(user: str, spender: str) -> int:
     return allow
 
 
+def _get_post_stake(user: str, post_id: int) -> int:
+    """patch_relay_permit_means: the wallet's stake on one post, both sides (what a setStake target is
+    measured against, and what a wallet with no VSP can still reduce)."""
+    key = f"stake:{user.lower()}:{int(post_id)}"
+    now = time.time()
+    if key in _bal_cache and now - _bal_cache[key][1] < _BAL_TTL:
+        return _bal_cache[key][0]
+    engine = w3.eth.contract(
+        address=Web3.to_checksum_address(STAKE_ENGINE_ADDRESS),
+        abi=USER_STAKE_ABI,
+    )
+    who = Web3.to_checksum_address(user)
+    held = int(engine.functions.getUserStake(who, int(post_id), 0).call()) \
+        + int(engine.functions.getUserStake(who, int(post_id), 1).call())
+    _bal_cache[key] = (held, now)
+    return held
+
+
 def invalidate_balance_cache(user: str):
     """Call after a successful permit or tx to bust the cache."""
     prefix = user.lower()
@@ -231,6 +262,35 @@ def check_relay_request(
                 f"Requested: {stake_amount / 1e18:.4f} VSP, "
                 f"balance: {balance / 1e18:.4f} VSP."
             )
+
+    elif selector == SEL_SET_STAKE:
+        # patch_relay_permit_means: the call the app sends today had no branch here, so a wallet with no
+        # VSP reached the permit step (two transactions the relay pays for) before the simulation
+        # refused it, and could repeat that at will (report of 2026-12-22).
+        from relay_permits import parse_set_stake
+        parsed = parse_set_stake(calldata_hex)
+        if parsed is None:
+            raise GuardError("Malformed stake request.")
+        post_id, target = parsed
+        try:
+            held = _get_post_stake(user_address, post_id)
+        except Exception:
+            raise GuardError("Could not read your stake on this post. Please try again.", 503)
+        want = abs(target)
+        if want == 0 and held == 0:
+            raise GuardError("You have no stake on this post to withdraw.")
+        increase = want - held
+        if increase > 0:
+            if want < MIN_STAKE_WEI:
+                raise GuardError(
+                    f"Stake amount too small. Minimum: {MIN_STAKE_WEI / 1e18:.4f} VSP."
+                )
+            if balance < increase:
+                raise GuardError(
+                    f"Insufficient VSP balance for this stake. "
+                    f"Needed: {increase / 1e18:.4f} VSP more, "
+                    f"balance: {balance / 1e18:.4f} VSP."
+                )
 
     # ── Guard 3: Allowance check ──────────────────────────────
     # If no permit is provided, the user must already have approved

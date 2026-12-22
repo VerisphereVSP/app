@@ -15,7 +15,7 @@ import logging
 from typing import Optional, List
 
 from fastapi import APIRouter, HTTPException, Depends, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from db import get_db
@@ -39,10 +39,19 @@ class InsertRequest(BaseModel):
 class EditRequest(BaseModel):
     new_text: str
 
+# patch_ai_input_caps: these three strings go to the model on one unit of the caller's AI budget. They had no
+# length limit (the atomicity and resolve routes stop at 500 characters), so one unit bought as much model input
+# as the provider would accept (report of 2026-12-16). A claim is at most 500 characters; the limits leave room
+# for a rough draft and its surrounding paragraph.
+CLEANUP_TEXT_MAX = 2000
+CLEANUP_TOPIC_MAX = 300
+CLEANUP_PARAGRAPH_MAX = 4000
+
+
 class CleanupRequest(BaseModel):
-    text: str
-    topic: str = ""
-    paragraph: str = ""  # patch_claim_resolve: the sentences around it, when the caller has them
+    text: str = Field(max_length=CLEANUP_TEXT_MAX)
+    topic: str = Field("", max_length=CLEANUP_TOPIC_MAX)
+    paragraph: str = Field("", max_length=CLEANUP_PARAGRAPH_MAX)  # patch_claim_resolve: the sentences around it, when the caller has them
 
 class RegisterRequest(BaseModel):
     """Empty — just triggers on-chain registration."""
@@ -457,7 +466,21 @@ def generate_article_endpoint(topic: str, req: GenerateRequest, request: Request
     # decorator could not find a client IP and every caller shared one global
     # "ai:unknown" bucket — one client could lock out AI features for all.
     """Generate (or regenerate) an article for a topic."""
-    return _generate_and_store(topic, db, refresh=req.refresh)
+    # patch_generate_refresh_preserves: refresh=true on an article that exists used to replace every section and
+    # sentence, claim-linked ones included, with fresh model prose — on a public route (report of 2026-12-16).
+    # It now takes the same path as POST /article/{topic}/refresh, which adds to the article and keeps what is
+    # there. Only a topic with no article yet is generated from nothing.
+    if req.refresh:
+        from articles.article_store import ensure_tables, get_article as _load, refresh_article
+        ensure_tables(db)
+        if _load(db, topic):
+            try:
+                refresh_article(db, topic)
+            except Exception as e:
+                logger.warning("Article refresh failed for '%s': %s", topic, e)
+                raise HTTPException(500, f"Refresh failed: {e}")
+            return _enrich_sentences(_load(db, topic), db)
+    return _generate_and_store(topic, db, refresh=False)
 
 
 def _generate_and_store(topic: str, db: Session, refresh: bool) -> dict:

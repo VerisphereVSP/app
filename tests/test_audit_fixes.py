@@ -236,7 +236,7 @@ class TestOneInFlight:
         wrapper = src[src.index("def _relay_async_sync("):src.index("def _relay_verified_flow(")]
         assert "finally:\n        for sender in held:\n            _leave_flight(sender)" in wrapper
         flow = src[src.index("def _relay_verified_flow("):]
-        assert flow.index("fwd.functions.verify(request_data).call()") < flow.index("_admit_sender(req.from_, held)") < flow.index("_execute_permit(body.permit)")
+        assert flow.index("fwd.functions.verify(request_data).call()") < flow.index("_admit_sender(req.from_, held)") < flow.index("_permits_to_send(body, calldata_hex)")  # patch_relay_permit_means: permits go through one chooser
         handler = src[src.index("async def relay_async("):src.index("def _admit_sender(")]
         assert "_enter_flight" not in handler                                           # nothing is held on an unverified name
 

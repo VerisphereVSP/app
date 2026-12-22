@@ -157,8 +157,10 @@ class TestSubmissionRule:
         # patch_relay_gas_fee_2: EIP-1559 figure (baseFee + 1.5 x priority), as tx_signer sends; eth_gasPrice x 1.2 fallback
         src = (ROOT / "relay.py").read_text()
         i = src.index("def _gas_price_wei")
-        body = src[i:i + 1200]
-        assert "baseFeePerGas" in body and "max_priority_fee) * 150 // 100" in body and "gas_price) * 120 // 100" in body
+        body = src[i:src.index("def _quote_or_503")]
+        # patch_relay_permit_means: the same figure now includes tx_signer's priority floor (relay_permits)
+        assert "baseFeePerGas" in body and "quoted_gas_price_wei(" in body and "quoted_legacy_gas_price_wei(" in body
+        assert "TX_PRIORITY_FLOOR_WEI" in body
         gw = (ROOT / "relay_gateway.py").read_text()
         assert '"feeCollector": _fee_collector()' in gw and '"basis": "gas"' in gw
 
