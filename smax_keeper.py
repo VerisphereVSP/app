@@ -66,6 +66,22 @@ import os
 
 logger = logging.getLogger(__name__)
 
+# patch_keeper_evidence_first: the least the keeper tips per gas. Nothing waits on a keeper transaction the way a
+# user waits on a relayed one, so it need not pay the relay's floor. Unset = the shared floor (TX_PRIORITY_FLOOR_GWEI),
+# i.e. no change; the signer still pays 1.5 x the network's suggested tip when that is higher.
+def _keeper_priority_floor_wei() -> int:
+    from tx_signer import TX_PRIORITY_FLOOR_WEI
+    raw = os.getenv("KEEPER_PRIORITY_FLOOR_GWEI", "").strip()
+    if not raw:
+        return int(TX_PRIORITY_FLOOR_WEI)
+    try:
+        return max(0, int(float(raw) * 1_000_000_000))
+    except ValueError:
+        return int(TX_PRIORITY_FLOOR_WEI)
+
+
+KEEPER_PRIORITY_FLOOR_WEI = _keeper_priority_floor_wei()
+
 # ── Tunables (env-overridable; defaults need no env-file edit to ship) ──
 KEEPER_INTERVAL_SEC = int(os.getenv("KEEPER_INTERVAL_SEC", "900"))
 KEEPER_CANDIDATES = int(os.getenv("KEEPER_CANDIDATES", "10"))
@@ -147,7 +163,8 @@ def _build():
     # so the cycle stops instead of stacking more unconfirmed pokes on top of it.
     sign_and_send = make_sign_and_send(
         account=account, w3=w3, receipt_timeout=120, gas_estimate_fallback=None,
-        logger=logger, label="smax_keeper", on_timeout="raise")
+        logger=logger, label="smax_keeper", on_timeout="raise",
+        priority_floor_wei=KEEPER_PRIORITY_FLOOR_WEI)  # patch_keeper_evidence_first
     _state.update(built=True, w3=w3, engine=engine, account=account,
                   sign_and_send=sign_and_send)
     logger.info("smax_keeper: initialized (engine=%s keeper=%s)",

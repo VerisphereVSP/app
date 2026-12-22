@@ -107,8 +107,12 @@ class TestQuote:
 
     def test_signer_and_quote_agree(self):
         src = (ROOT / "tx_signer.py").read_text()
-        assert "max(w3.eth.max_priority_fee * 150 // 100, TX_PRIORITY_FLOOR_WEI)" in src
-        assert "max(gp * 120 // 100, gp + TX_PRIORITY_FLOOR_WEI)" in src
+        # patch_keeper_evidence_first: `floor` is TX_PRIORITY_FLOOR_WEI unless a signer was built with its own
+        assert "floor = TX_PRIORITY_FLOOR_WEI if priority_floor_wei is None else" in src
+        assert "max(w3.eth.max_priority_fee * 150 // 100, floor)" in src
+        assert "max(gp * 120 // 100, gp + floor)" in src
+        relay_wallet = (ROOT / "relay_wallet.py").read_text()
+        assert "priority_floor_wei" not in relay_wallet        # the relay keeps the shared floor the quote assumes
 
     def test_permit_gas_is_billed_at_half_the_limit_or_more(self):
         assert rp.permit_gas_units(0, 120_000, 75_000) == 0
