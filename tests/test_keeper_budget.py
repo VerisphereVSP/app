@@ -229,32 +229,78 @@ def test_a_site_with_no_stake_sends_nothing_and_the_pass_is_done(monkeypatch):
     assert _metric(w, "settle_pass_settled") == [0] and w.alerts == []
 
 
-def test_the_repair_path_records_its_cost_but_is_never_held_by_the_budget(monkeypatch):
-    w = _World({3: _post(10 * V), 5: _post(10 * V), 10: _post(1 * V)}, links=[(5, 3, 10)])
-    _wire(monkeypatch, w, 0.0000001)                  # a budget nothing fits in
+class _Thread:
+    def __init__(self, target, **kw):
+        self.target = target
 
-    class _Thread:
-        def __init__(self, target, **kw):
-            self.target = target
+    def start(self):
+        self.target()
 
-        def start(self):
-            self.target()
 
+def _fresh_repair(monkeypatch, budget_avax, max_sends=60):
     monkeypatch.setattr("threading.Thread", _Thread)
-    stk._repair_last.clear()
+    monkeypatch.setattr(stk, "REPAIR_BUDGET_WEI", int(budget_avax * 10**18))
+    monkeypatch.setattr(stk, "REPAIR_MAX_SENDS_PER_DAY", max_sends)
+    for d in (stk._repair_last, stk._repair_sends, stk._repair_mem):
+        d.clear()
+    stk._repair_alerted.clear()
+
+
+def test_the_repair_path_is_held_by_its_own_allowance_not_by_the_pass_budget(monkeypatch):
+    w = _World({3: _post(10 * V), 5: _post(10 * V), 10: _post(1 * V)}, links=[(5, 3, 10)])
+    _wire(monkeypatch, w, 0.0000001)                  # a pass budget nothing fits in
+    _fresh_repair(monkeypatch, 1.0)                   # a repair allowance that covers the hop
     assert stk.repair_async(lambda: _RepairDB(w), 3) is True
     assert w.sent == [5, 10, 3]
     assert len(_metric(w, "settle_spend_avax")) == 3
 
 
+def test_the_repair_stops_at_its_allowance_and_says_so_once(monkeypatch):
+    w = _World({3: _post(10 * V), 5: _post(10 * V), 10: _post(1 * V)}, links=[(5, 3, 10)])
+    _wire(monkeypatch, w, 1.0)
+    _fresh_repair(monkeypatch, 0.05)                  # 0.02 AVAX a settlement: two fit, the third does not
+    alerts = []
+    monkeypatch.setattr(stk, "_alert_repair_budget", lambda e, sp: alerts.append(e))
+    assert stk.repair_async(lambda: _RepairDB(w), 3) is True
+    assert w.sent == [5, 10]
+    assert alerts == [E]
+
+
+def test_the_repair_is_also_held_by_a_number_of_sends(monkeypatch):
+    w = _World({3: _post(10 * V), 5: _post(10 * V), 10: _post(1 * V)}, links=[(5, 3, 10)])
+    _wire(monkeypatch, w, 1.0)
+    _fresh_repair(monkeypatch, 0, max_sends=1)        # no AVAX ceiling: the count alone stops it
+    assert stk.repair_async(lambda: _RepairDB(w), 3) is True
+    assert w.sent == [5]
+
+
+def test_unstaked_links_and_their_parents_are_not_settled_by_a_repair(monkeypatch):
+    # the reported flood: many links with no stake pointed at one post
+    posts = {3: _post(10 * V), 5: _post(10 * V), 10: _post(1 * V)}
+    links = [(5, 3, 10)]
+    for i in range(200):
+        posts[1000 + i] = _post(0)                    # an unstaked link
+        posts[2000 + i] = _post(1 * V)                # its parent (staked or not: the link carries nothing)
+        links.append((2000 + i, 3, 1000 + i))
+    w = _World(posts, links=links)
+    _wire(monkeypatch, w, 1.0)
+    _fresh_repair(monkeypatch, 100.0, max_sends=10_000)
+    assert stk.repair_async(lambda: _RepairDB(w), 3) is True
+    assert w.sent == [5, 10, 3]
+
+
 class _RepairDB:
-    """one_hop's query: (from_post_id, link_post_id) rows for a child."""
+    """repair_hop's query: (parent, link, link stake, parent stake) for a post's staked incoming links."""
     def __init__(self, world):
         self.w = world
 
     def execute(self, _sql, params=None):
-        rows = sorted(((a, l) for a, b, l in self.w.links if b == params["p"]), key=lambda r: r[1])
-        return types.SimpleNamespace(fetchall=lambda: rows)
+        if "chain_link" not in str(_sql):
+            raise RuntimeError("not the repair query")   # the spend lookup falls back to this process's count
+        stake = lambda pid: self.w.posts[pid]["live"] / V
+        rows = [(a, l, stake(l), stake(a)) for a, b, l in self.w.links if b == params["p"] and stake(l) > 0]
+        rows.sort(key=lambda r: (-r[2], r[1]))
+        return types.SimpleNamespace(fetchall=lambda: rows[:params["n"]])
 
     def close(self):
         pass

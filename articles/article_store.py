@@ -91,7 +91,10 @@ def disambiguate(db: Session, prefix: str, limit: int = 8) -> List[Dict[str, str
             "WHERE post_id IS NOT NULL AND LOWER(claim_text) LIKE :p "
             "ORDER BY claim_text LIMIT :l"
         ), {"p": "%" + key + "%", "l": remaining}).fetchall()
+        import claim_hide
         for r in claims:
+            if claim_hide.is_hidden_text(db, r[0]):  # patch_hide_any_case: not offered as a suggestion at all
+                continue
             k = _norm(r[0])
             if k not in seen:
                 results.append({"key": k, "title": r[0], "source": "claim"})

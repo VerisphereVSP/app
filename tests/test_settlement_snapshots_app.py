@@ -95,7 +95,23 @@ def test_repair_async_settles_hop_in_order_and_respects_cooldown(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "smax_keeper", fake_sk)
     stk._repair_last.clear()
-    db = _FakeDB([(7, 3, 20), (5, 3, 21)])
+    class _HopDB:  # repair_hop's query: (parent, link, link stake, parent stake), staked links only
+        def execute(self, _sql, params=None):
+            if "chain_link" not in str(_sql):
+                raise RuntimeError("not the repair query")
+            return types.SimpleNamespace(fetchall=lambda: [(7, 20, 2.0, 9.0), (5, 21, 1.0, 9.0)])
+
+        def close(self):
+            pass
+
+        def commit(self):
+            pass
+
+    db = _HopDB()
+    for d in (stk._repair_sends, stk._repair_mem):
+        d.clear()
+    monkeypatch.setattr(stk, "_note_spend", lambda *a, **k: 0)
+    monkeypatch.setattr(stk, "_gas_price_wei", lambda w3: 0)
 
     class _Thread:  # run synchronously
         def __init__(self, target, **kw):

@@ -62,6 +62,12 @@ MAX_PER_CYCLE = int(os.getenv("SETTLE_KEEPER_MAX_PER_CYCLE", "200"))
 # patch_keeper_budget
 BUDGET_WEI = int(float(os.getenv("SETTLE_BUDGET_AVAX_PER_DAY", "0.05")) * 10**18)
 MAX_AGE_EPOCHS = int(os.getenv("SETTLE_MAX_AGE_EPOCHS", "7"))
+# patch_keeper_repair_limits: the on-demand repair has its own ceilings. It is started by a relay request that
+# is refused before any fee is taken, so what it may spend is bounded here and not by who asks.
+REPAIR_MAX_EDGES = int(os.getenv("SETTLE_REPAIR_MAX_EDGES", "16"))
+REPAIR_BUDGET_WEI = int(float(os.getenv("SETTLE_REPAIR_BUDGET_AVAX_PER_DAY", "0.05")) * 10**18)
+REPAIR_MAX_SENDS_PER_DAY = int(os.getenv("SETTLE_REPAIR_MAX_SENDS_PER_DAY", "60"))
+RANKED_LOTS = int(os.getenv("SETTLE_RANKED_LOTS", "100"))  # StakeEngine.MAX_RANKED_LOTS
 DEFAULT_SETTLE_GAS = 300_000  # used only when the node cannot estimate
 _POLICY_ABI = [{"type": "function", "name": "minTotalStakeVSP", "stateMutability": "view",
                 "inputs": [], "outputs": [{"name": "", "type": "uint256"}]}]
@@ -394,13 +400,91 @@ def _note_spend(db_session_factory, w3, epoch: int, tx_hash, estimate_wei: int, 
 
 def one_hop(db, post_id: int) -> list[int]:
     """The posts whose snapshots `post_id`'s settlement reads, in keeper order: the parents of its
-    incoming links, then those links, then the post itself. What repair_async settles."""
+    incoming links, then those links, then the post itself. (The on-demand repair settles the staked
+    part of this, within its own limits: see repair_hop.)"""
     from sqlalchemy import text as T
     rows = db.execute(T("SELECT from_post_id, link_post_id FROM chain_link WHERE to_post_id = :p ORDER BY link_post_id"),
                       {"p": int(post_id)}).fetchall()
     parents = sorted({int(r[0]) for r in rows})
     links = [int(r[1]) for r in rows]
     return parents + links + [int(post_id)]
+
+
+def repair_selection(rows, limit: int) -> tuple[list[int], int]:
+    """patch_keeper_repair_limits: which of a post's incoming links a repair settles. `rows` are
+    (parent, link, link stake, parent stake) as the index has them. A link counts toward the post's
+    settlement only when it and its parent hold stake, so only those can be the stale snapshot a
+    user's stake was refused for; the rest are left alone. The largest `limit` links are kept.
+    Returns (parents, then links, in keeper order; how many staked links were left out)."""
+    staked = [(float(r[2] or 0), int(r[0]), int(r[1])) for r in rows if (r[2] or 0) > 0 and (r[3] or 0) > 0]
+    staked.sort(key=lambda t: (-t[0], t[2]))
+    kept = staked[:max(0, int(limit))]
+    parents = sorted({p for _s, p, _l in kept})
+    links = sorted(l for _s, _p, l in kept)
+    return parents + links, len(staked) - len(kept)
+
+
+def repair_hop(db, post_id: int, limit: int | None = None) -> tuple[list[int], int]:
+    """patch_keeper_repair_limits: what repair_async settles for `post_id`: the staked parents and
+    links that feed it (at most `limit` links, largest first), then the post itself. The post is
+    always included: the keeper path settles it whatever the state of its parents, and once it is
+    settled for this epoch the user's retry goes through."""
+    from sqlalchemy import text as T
+    rows = db.execute(T(
+        "SELECT l.from_post_id, l.link_post_id, "
+        "       COALESCE(lp.support_total, 0) + COALESCE(lp.challenge_total, 0), "
+        "       COALESCE(pp.support_total, 0) + COALESCE(pp.challenge_total, 0) "
+        "FROM chain_link l "
+        "LEFT JOIN chain_post lp ON lp.post_id = l.link_post_id "
+        "LEFT JOIN chain_post pp ON pp.post_id = l.from_post_id "
+        "WHERE l.to_post_id = :p "
+        "  AND COALESCE(lp.support_total, 0) + COALESCE(lp.challenge_total, 0) > 0 "
+        "ORDER BY 3 DESC, l.link_post_id LIMIT :n"),
+        {"p": int(post_id), "n": 4 * max(1, int(limit if limit is not None else REPAIR_MAX_EDGES))}).fetchall()
+    hop, left_out = repair_selection(rows, REPAIR_MAX_EDGES if limit is None else limit)
+    return hop + [int(post_id)], left_out
+
+
+def repair_may_send(spent_wei: int, cost_wei: int, budget_wei: int, sends: int, max_sends: int) -> bool:
+    """patch_keeper_repair_limits: may the repair send one more settlement today? Two ceilings, either
+    of which stops it: what repairs have cost this epoch, and how many sends they have made (the
+    second holds when the price of gas cannot be read and every cost reads as zero)."""
+    if max_sends > 0 and sends >= max_sends:
+        return False
+    if budget_wei > 0 and spent_wei + cost_wei > budget_wei:
+        return False
+    return True
+
+
+def crowded_sides(rows, ranked_lots: int) -> list[tuple[int, int, int]]:
+    """patch_ranked_order_watch: (post, side, stakers) for every side that has as many stakers as the
+    contract ranks one by one. Above that number the rest share a pool, and after a settlement a
+    pool member can have outgrown a ranked one without being promoted until the next stake or
+    withdrawal on that side. `rows` are (post, side, stakers)."""
+    return sorted((int(p), int(sd), int(n)) for p, sd, n in rows if int(n) >= int(ranked_lots))
+
+
+def _watch_ranked_order(db_session_factory, epoch: int) -> None:
+    """patch_ranked_order_watch: once per pass, say so when a side is full. Never raises."""
+    try:
+        from sqlalchemy import text as T
+        db = db_session_factory()
+        try:
+            rows = db.execute(T("SELECT post_id, side, COUNT(*) FROM chain_user_stake WHERE amount > 0 "
+                                "GROUP BY post_id, side HAVING COUNT(*) >= :n"), {"n": RANKED_LOTS}).fetchall()
+        finally:
+            db.close()
+        full = crowded_sides(rows, RANKED_LOTS)
+        _stats["crowded_sides"] = len(full)
+        if full:
+            logger.warning("settle_keeper: %d side(s) hold %d or more stakers — ranked order can lag after "
+                           "settlement there: %s", len(full), RANKED_LOTS, full[:10])
+            import notify
+            notify.send_alert("settle_keeper_ranked_full",
+                              f"{len(full)} side(s) have {RANKED_LOTS}+ stakers: ranked order can lag after settlement",
+                              epoch=epoch, sides=str(full[:10]))
+    except Exception as e:
+        logger.warning("settle_keeper: ranked-order watch failed: %s", e)
 
 
 def poll_once(db_session_factory) -> None:
@@ -496,10 +580,15 @@ def poll_once(db_session_factory) -> None:
                  len(deferred) + max(0, len(todo) - MAX_PER_CYCLE))
     if deferred:
         _alert_deferred(current_epoch, len(deferred), spent)
+    _watch_ranked_order(db_session_factory, current_epoch)  # patch_ranked_order_watch
 
 
 # ── on-demand repair (user path hit SettleFirst) ────────────────────────────────────────────
 _repair_last: dict[int, float] = {}
+_repair_lock = __import__("threading").Lock()
+_repair_sends: dict[int, int] = {}   # epoch -> settlements the repair has sent (this process)
+_repair_mem: dict[int, int] = {}     # epoch -> wei the repair has committed to (this process)
+_repair_alerted: set[int] = set()
 REPAIR_COOLDOWN_SEC = int(os.getenv("SETTLE_REPAIR_COOLDOWN_SEC", "60"))
 
 
@@ -529,16 +618,34 @@ def repair_async(db_session_factory, post_id: int) -> bool:
             current_epoch = sk2._state["w3"].eth.get_block("latest").timestamp // EPOCH_SEC
             db = db_session_factory()
             try:
-                hop = one_hop(db, post_id)
+                hop, left_out = repair_hop(db, post_id)  # patch_keeper_repair_limits
             finally:
                 db.close()
+            if left_out:
+                logger.info("settle_keeper: repair for post=%d leaves %d staked links to the daily pass", post_id, left_out)
+            w3r, keeper = sk2._state["w3"], sk2._state["account"].address
+            price = _gas_price_wei(w3r)
             for pid in hop:
                 if engine.functions.getLastSnapshotEpoch(pid).call() >= current_epoch:
                     continue
-                tx = engine.functions.updatePost(pid).build_transaction({"from": sk2._state["account"].address})
+                cost = _estimate_cost_wei(engine, keeper, pid, price)
+                with _repair_lock:
+                    spent = _repair_spent_wei(db_session_factory, current_epoch)
+                    ok = repair_may_send(spent, cost, REPAIR_BUDGET_WEI, _repair_sends.get(current_epoch, 0),
+                                         REPAIR_MAX_SENDS_PER_DAY)
+                    if ok:
+                        _repair_sends[current_epoch] = _repair_sends.get(current_epoch, 0) + 1
+                        _repair_mem[current_epoch] = _repair_mem.get(current_epoch, 0) + cost  # reserved; the receipt is recorded below
+                if not ok:
+                    logger.warning("settle_keeper: repair for post=%d stopped at post=%d — today's repair allowance "
+                                   "is used (%.4f of %.4f AVAX, %d sends)", post_id, pid, spent / 10**18,
+                                   REPAIR_BUDGET_WEI / 10**18, _repair_sends.get(current_epoch, 0))
+                    _alert_repair_budget(current_epoch, spent)
+                    break
+                tx = engine.functions.updatePost(pid).build_transaction({"from": keeper})
                 tx_hash = sign_and_send(tx)
                 _stats["settled"] += 1
-                _note_spend(db_session_factory, sk2._state["w3"], current_epoch, tx_hash, 0, "repair")  # patch_keeper_budget
+                _note_spend(db_session_factory, w3r, current_epoch, tx_hash, cost, "repair")  # patch_keeper_budget
                 logger.info("settle_keeper: repair for post=%d settled post=%d tx=%s", post_id, pid, tx_hash)
         except Exception as e:
             logger.error("settle_keeper: repair for post=%d failed: %s", post_id, e)
@@ -553,6 +660,39 @@ def _alert(post_id: int, detail: str):
         import notify
         notify.send_alert("settle_keeper_failed", f"settlement pass failed for post {post_id}",
                           post_id=post_id, detail=detail[:300])
+    except Exception:
+        pass
+
+
+def _repair_spent_wei(db_session_factory, epoch: int) -> int:
+    """patch_keeper_repair_limits: what on-demand repairs have cost this epoch — the recorded sends of
+    every process, or this process's own count when that is higher or the table cannot be read."""
+    mem = _repair_mem.get(epoch, 0)
+    try:
+        from sqlalchemy import text as T
+        db = db_session_factory()
+        try:
+            rows = db.execute(T("SELECT COALESCE(SUM(value_num), 0) FROM ops_metrics "
+                                "WHERE metric = 'settle_spend_avax' AND labels->>'epoch' = :e "
+                                "AND labels->>'kind' = 'repair'"), {"e": str(int(epoch))}).fetchall()
+        finally:
+            db.close()
+        return max(mem, int(float(rows[0][0]) * 10**18)) if rows else mem
+    except Exception:
+        return mem
+
+
+def _alert_repair_budget(epoch: int, spent_wei: int):
+    """patch_keeper_repair_limits: once per epoch per process."""
+    if epoch in _repair_alerted:
+        return
+    _repair_alerted.add(epoch)
+    try:
+        import notify
+        notify.send_alert("settle_keeper_repair_budget",
+                          f"on-demand settlement repairs reached today's allowance in epoch {epoch}",
+                          epoch=epoch, spent_avax=round(spent_wei / 10**18, 6),
+                          budget_avax=REPAIR_BUDGET_WEI / 10**18, max_sends=REPAIR_MAX_SENDS_PER_DAY)
     except Exception:
         pass
 

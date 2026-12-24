@@ -382,7 +382,7 @@ class TestEscrow:
         _, c = db_and_client
         issue(c, "2"); issue(c, "3")
         d = c.get("/api/invites/escrow").json()
-        assert d == {"escrow_address": ESCROW, "open_vsp": "5", "escrow_balance_vsp": "5", "covered": True}
+        assert d == {"escrow_address": ESCROW, "open_vsp": "5", "unsettled_vsp": "0", "escrow_balance_vsp": "5", "covered": True}
         chain.balances[ESCROW] = 10 ** 18
         assert c.get("/api/invites/escrow").json()["covered"] is False
 
@@ -533,8 +533,153 @@ class TestPayoutOutcome:
     def test_source_pays_only_after_a_claim(self):
         src = (ROOT / "invites.py").read_text(encoding="utf-8")
         assert "def _close(" not in src                                   # the pay-then-close helper is gone
-        assert src.count("escrow_pay(") == 3                              # its definition, the redemption, and _refund
+        assert src.count("escrow_pay(") == 4                              # its definition, the redemption, _refund, and the reconciler
+        k = src.index("def reconcile_stranded("); rec = src[k:src.index("@router.post(\"/api/invites\")")]
+        assert rec.index("refund_tx = 'returning'") < rec.index("escrow_pay(")   # the reconciler claims the row before it pays
         i = src.index("def _refund("); body = src[i:src.index("def expire_due(")]
         assert body.index("_claim(db, h, status)") < body.index("escrow_pay(")
         j = src.index("def invites_redeem("); red = src[j:src.index("def invites_revoke(")]
         assert red.index("AND status = 'open'") < red.index("escrow_pay(")
+
+
+# ── patch_invite_reconcile (report of 2026-12-23) ───────────────────────────────────────────────────────────────
+class TestLimitsHoldForRequestsSentTogether:
+    """The limits were read before the attempt's row was written, with nothing held in between: requests sent
+    together each read the same counts and all passed."""
+
+    def rows(self, db_and_client):
+        with db_and_client[0]() as db:
+            return [dict(r._mapping) for r in db.execute(text("SELECT * FROM invite_code ORDER BY id")).all()]
+
+    def test_an_attempt_in_flight_counts_toward_the_open_limit(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        monkeypatch.setattr(invites, "INVITE_MAX_OUTSTANDING", 2)
+        monkeypatch.setattr(invites, "INVITE_MAX_PER_HOUR", 0)
+        issue(c)
+        codes, real = [], chain.escrow_pull
+
+        def pull(sponsor, amount_wei, permit):
+            # a second and third request arrive while this one's transfer is still on its way
+            if not codes:
+                codes.append("busy")
+                codes.append(c.post("/api/invites", json={"amount_vsp": "2", "expires_days": 30, "permit": permit_for("2")}).status_code)
+            return real(sponsor, amount_wei, permit)
+        monkeypatch.setattr(invites, "escrow_pull", pull)
+        r = c.post("/api/invites", json={"amount_vsp": "2", "expires_days": 30, "permit": permit_for("2")})
+        assert r.status_code == 200 and codes == ["busy", 429]
+        assert [x["status"] for x in self.rows(db_and_client)].count("open") == 2      # never above the limit
+        assert len(chain.pulls) == 2                                                    # the refused one moved nothing
+
+    def test_the_limits_are_measured_again_after_the_row_is_written(self):
+        src = (ROOT / "invites.py").read_text(encoding="utf-8")
+        body = src[src.index("def invites_issue("):src.index("def invites_peek(")]
+        insert = body.index("NULL, 'pending', :p)")
+        assert insert < body.index("if held_slots(db, sponsor) > INVITE_MAX_OUTSTANDING:") < body.index("tx = escrow_pull(")
+        assert insert < body.index("issued_last_hour(db, sponsor) > INVITE_MAX_PER_HOUR") < body.index("tx = escrow_pull(")
+
+    def test_the_hourly_limit_holds_too(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        monkeypatch.setattr(invites, "INVITE_MAX_PER_HOUR", 1)
+        seen, real_count = [], invites.issued_last_hour
+
+        def racing_count(db, sponsor):        # the read before the insert sees nothing: another request is "ahead"
+            seen.append(1)
+            return 0 if len(seen) == 1 else real_count(db, sponsor) + 1
+        monkeypatch.setattr(invites, "issued_last_hour", racing_count)
+        r = c.post("/api/invites", json={"amount_vsp": "2", "expires_days": 30, "permit": permit_for("2")})
+        assert r.status_code == 429 and chain.pulls == []
+        assert [x["status"] for x in self.rows(db_and_client)] == ["failed"]
+
+
+class TestStrandedAttempts:
+    """A row left 'pending' or 'unconfirmed' was never looked at again."""
+
+    def rows(self, db_and_client):
+        with db_and_client[0]() as db:
+            return [dict(r._mapping) for r in db.execute(text("SELECT * FROM invite_code ORDER BY id")).all()]
+
+    def strand(self, db_and_client, status, tx, age_s=3600, amount=2 * 10 ** 18):
+        with db_and_client[0]() as db:
+            created = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+            db.execute(text("INSERT INTO invite_code (code_hash, sponsor, amount_wei, created_at, expires_at, escrow_tx, status) "
+                            "VALUES (:h, :s, :a, :c, :e, :tx, :st)"),
+                       {"h": f"{status}-{tx}-{age_s}", "s": sponsor_account().address.lower(), "a": str(amount), "c": created,
+                        "e": created + timedelta(days=30), "tx": tx, "st": status})
+            db.commit()
+
+    def run(self, db_and_client, monkeypatch, receipts):
+        monkeypatch.setattr(invites, "_receipt_status", lambda tx: receipts.get(tx))
+        with db_and_client[0]() as db:
+            return invites.reconcile_stranded(db)
+
+    def test_the_hash_is_on_the_row_before_the_receipt_is_awaited(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        seen, real = [], chain.escrow_pull
+
+        def pull(sponsor, amount_wei, permit):
+            invites._on_sent.get()("0xsent")                                           # what the real pull does once it has sent
+            seen.append([(r["status"], r["escrow_tx"]) for r in self.rows(db_and_client)])
+            return real(sponsor, amount_wei, permit)
+        monkeypatch.setattr(invites, "escrow_pull", pull)
+        issue(c)
+        assert seen == [[("pending", "0xsent")]]
+
+    def test_nothing_was_sent(self, chain, db_and_client, monkeypatch):
+        self.strand(db_and_client, "pending", None)
+        assert self.run(db_and_client, monkeypatch, {}) == {"failed": 1, "returned": 0, "waiting": 0}
+        (row,) = self.rows(db_and_client)
+        assert row["status"] == "failed" and row["refund_tx"] is None and chain.pays == []
+
+    def test_the_transfer_reverted(self, chain, db_and_client, monkeypatch):
+        self.strand(db_and_client, "unconfirmed", "0xaa")
+        assert self.run(db_and_client, monkeypatch, {"0xaa": 0})["failed"] == 1
+        assert self.rows(db_and_client)[0]["status"] == "failed" and chain.pays == []
+
+    def test_the_transfer_landed_so_the_vsp_goes_back_once(self, chain, db_and_client, monkeypatch):
+        chain.balances[ESCROW] = 2 * 10 ** 18
+        self.strand(db_and_client, "pending", "0xbb")
+        assert self.run(db_and_client, monkeypatch, {"0xbb": 1}) == {"failed": 0, "returned": 1, "waiting": 0}
+        (row,) = self.rows(db_and_client)
+        assert row["status"] == "failed" and row["refund_tx"] not in (None, "returning")
+        assert chain.pays == [(sponsor_account().address.lower(), 2 * 10 ** 18)]
+        assert self.run(db_and_client, monkeypatch, {"0xbb": 1}) == {"failed": 0, "returned": 0, "waiting": 0}
+        assert len(chain.pays) == 1                                                     # a second sweep pays nothing
+
+    def test_a_transfer_not_yet_known_is_left_alone(self, chain, db_and_client, monkeypatch):
+        self.strand(db_and_client, "unconfirmed", "0xcc")
+        assert self.run(db_and_client, monkeypatch, {}) == {"failed": 0, "returned": 0, "waiting": 1}
+        assert self.rows(db_and_client)[0]["status"] == "unconfirmed" and chain.pays == []
+
+    def test_a_recent_attempt_is_not_touched(self, chain, db_and_client, monkeypatch):
+        self.strand(db_and_client, "pending", None, age_s=30)                          # a request still in flight
+        assert self.run(db_and_client, monkeypatch, {}) == {"failed": 0, "returned": 0, "waiting": 0}
+        assert self.rows(db_and_client)[0]["status"] == "pending"
+
+    def test_a_return_that_moved_nothing_is_tried_again(self, chain, db_and_client, monkeypatch):
+        chain.balances[ESCROW] = 2 * 10 ** 18
+        self.strand(db_and_client, "pending", "0xdd")
+        chain.fail_pay = True
+        assert self.run(db_and_client, monkeypatch, {"0xdd": 1})["waiting"] == 1
+        (row,) = self.rows(db_and_client)
+        assert row["status"] == "unconfirmed" and row["refund_tx"] is None
+        chain.fail_pay = False
+        assert self.run(db_and_client, monkeypatch, {"0xdd": 1})["returned"] == 1 and len(chain.pays) == 1
+
+    def test_a_request_that_finishes_after_its_row_was_settled_hands_out_no_code(self, chain, db_and_client, monkeypatch):
+        _, c = db_and_client
+        real = chain.escrow_pull
+
+        def pull(sponsor, amount_wei, permit):
+            with db_and_client[0]() as db:                                            # the reconciler got there first
+                db.execute(text("UPDATE invite_code SET status = 'failed' WHERE status = 'pending'")); db.commit()
+            return real(sponsor, amount_wei, permit)
+        monkeypatch.setattr(invites, "escrow_pull", pull)
+        r = c.post("/api/invites", json={"amount_vsp": "2", "expires_days": 30, "permit": permit_for("2")})
+        assert r.status_code == 502 and "code" not in r.json()
+
+    def test_escrow_coverage_counts_what_is_owed_for_stranded_attempts(self, chain, db_and_client):
+        _, c = db_and_client
+        issue(c, "2")
+        self.strand(db_and_client, "unconfirmed", "0xee", amount=3 * 10 ** 18)
+        d = c.get("/api/invites/escrow").json()
+        assert d["open_vsp"] == "2" and d["unsettled_vsp"] == "3" and d["covered"] is False   # escrow holds 2, owes up to 5

@@ -125,6 +125,11 @@ async def lifespan(app):
                     n = expire_due(db)
                     if n:
                         print(f"invites: refunded {n} expired invitation(s)")
+                    # patch_invite_reconcile: attempts that never became invitations are settled here too
+                    from invites import reconcile_stranded
+                    r = reconcile_stranded(db)
+                    if r["failed"] or r["returned"] or r["waiting"]:
+                        print(f"invites: stranded attempts — closed {r['failed']}, returned {r['returned']}, waiting {r['waiting']}")
                 finally:
                     db.close()
             except Exception as e:
