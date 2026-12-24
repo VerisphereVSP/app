@@ -191,7 +191,11 @@ def search_claims(q: str = "", limit: int = 50, include_links: bool = False, db:
     # Filter by search query
     if q.strip():
         ql = q.lower()
-        posts = [p for p in posts if ql in p["text"].lower() or ql in str(p["post_id"])]
+        # patch_hide_any_case: a hidden claim is found by its number only; matching its words would tell the
+        # searcher which words it contains
+        import claim_hide
+        _hidden = claim_hide.hidden_ids(db)
+        posts = [p for p in posts if (p["post_id"] not in _hidden and ql in p["text"].lower()) or ql in str(p["post_id"])]
 
     claims = []
     for p in posts[:limit]:

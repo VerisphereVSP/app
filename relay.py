@@ -521,10 +521,15 @@ def _permits_to_send(body, calldata_hex: str) -> list:
             logger.info("%s not sent for %s: allowance %d already covers %d", name, owner[:10], current, value)
     if wanted:
         balance = int(vsp.functions.balanceOf(owner).call())
-        held = _held_on_post(owner, calldata_hex) if balance == 0 else 0
+        held = _held_on_post(owner, calldata_hex)
         if not relay_permits.has_means(balance, held):
             raise HTTPException(400, "This wallet holds no VSP and has no stake on this post, so there is nothing "
                                      "a permit could be used for.")
+        # patch_relay_known_actions: only with an action whose needs are known, and only when the wallet can meet them
+        why = relay_permits.permit_refusal(relay_permits.selector_of(calldata_hex), balance, held,
+                                           relay_permits.action_pull_wei(calldata_hex, held, relay_guard.POSTING_FEE_WEI))
+        if why:
+            raise HTTPException(400, why)
     return wanted
 
 
@@ -851,6 +856,22 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         _gate_memo(calldata_hex)  # patch_postreview_memo_dark: memo dark-gate (see _gate_memo above)
         _moderate_claim(calldata_hex)  # Content moderation gate
 
+        # patch_relay_known_actions: a claim that already exists is answered here, before the relay pays for a
+        # permit. The registry reports a duplicate before it takes the posting fee, so this free call needs no
+        # allowance. It used to run after the permits: a duplicate cost the relay two transactions, took no fee
+        # and fed no throttle.
+        is_create = (
+            req.to.lower() == POST_REGISTRY_ADDRESS.lower()
+            and calldata_hex[:8] == CREATE_CLAIM_SELECTOR
+        )
+        if is_create:
+            dup = _check_duplicate_claim(calldata_hex, req.from_, db)
+            if dup:
+                logger.info("Pre-flight: claim already exists on-chain, returning existing")
+                # In async mode the frontend wasn't waiting for a result. Return
+                # the duplicate marker; client can route accordingly.
+                return {"status": "duplicate_claim", "claim": dup.get("claim")}
+
         # Permits (gasless pre-grant of allowances)
         # patch_relay_permit_means: only a permit that raises an allowance is sent, and only for a wallet that
         # could go on to succeed; `permits_paid` counts what the relay paid for in this request.
@@ -878,18 +899,7 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         # rejects the user cleanly; the FE retries.
         # (signature verification moved BEFORE permits — review F #3, 2026-09-18)
 
-        # createClaim detection — pre-flight duplicate check
-        is_create = (
-            req.to.lower() == POST_REGISTRY_ADDRESS.lower()
-            and calldata_hex[:8] == CREATE_CLAIM_SELECTOR
-        )
-        if is_create:
-            dup = _check_duplicate_claim(calldata_hex, req.from_, db)
-            if dup:
-                logger.info("Pre-flight: claim already exists on-chain, returning existing")
-                # In async mode the frontend wasn't waiting for a result. Return
-                # the duplicate marker; client can route accordingly.
-                return {"status": "duplicate_claim", "claim": dup.get("claim")}
+        # (the createClaim duplicate check now runs before the permits — patch_relay_known_actions)
 
         # Pre-flight simulation for non-create calls
         if not is_create:

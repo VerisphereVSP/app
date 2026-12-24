@@ -392,7 +392,8 @@ class TestSafeFetchPeer:
         seen = []
         monkeypatch.setattr(safe_fetch, "_check_ip", lambda addr: seen.append(addr))
         _, body = safe_fetch.fetch_text(local_url)
-        assert seen == ["127.0.0.1"] and body == b"<p>internal page</p>"
+        # once when the URL is examined (patch_safe_fetch_pinned), once off the connected socket
+        assert seen == ["127.0.0.1", "127.0.0.1"] and body == b"<p>internal page</p>"
 
     def test_an_unreadable_address_is_refused(self, local_url, monkeypatch):
         monkeypatch.setattr(safe_fetch, "_peer_address", lambda resp: None)

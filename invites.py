@@ -175,6 +175,13 @@ def escrow_precheck(sponsor: str, amount_wei: int, permit) -> None:
     _permit_static_check(permit)
 
 
+# patch_invite_reconcile: set by invites_issue for the length of one attempt; called with the transfer's hash as
+# soon as it has been sent, before its receipt is awaited, so the attempt's row carries the hash even if this
+# process stops while waiting.
+import contextvars
+_on_sent: contextvars.ContextVar = contextvars.ContextVar("invite_on_sent", default=None)
+
+
 def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
     """permit(sponsor → escrow) then transferFrom(sponsor, escrow, amount). Returns the transferFrom tx hash."""
     from web3 import Web3
@@ -186,6 +193,12 @@ def escrow_pull(sponsor: str, amount_wei: int, permit) -> str:
         .build_transaction({"from": account.address, "gas": 120_000})
     tx_hash = sign_and_send(tx)
     h = tx_hash if isinstance(tx_hash, str) else tx_hash.hex()
+    on_sent = _on_sent.get()
+    if on_sent is not None:
+        try:
+            on_sent(h)
+        except Exception:
+            logger.error("invites: could not record the sent escrow transfer %s", h, exc_info=True)
     try:
         receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
     except Exception as e:
@@ -286,6 +299,21 @@ def _get_by_hash(db: Session, h: str):
 def open_count(db: Session, sponsor: str) -> int:
     return int(db.execute(sql_text("SELECT COUNT(*) FROM invite_code WHERE sponsor = :s AND status = 'open'"),
                           {"s": sponsor.lower()}).scalar() or 0)
+
+
+def held_slots(db: Session, sponsor: str) -> int:
+    """patch_invite_reconcile: the sponsor's open invitations plus the attempts still in flight. The limits are
+    measured on this, after the attempt's own row is written (see invites_issue)."""
+    return int(db.execute(sql_text("SELECT COUNT(*) FROM invite_code WHERE sponsor = :s AND status IN ('open', 'pending')"),
+                          {"s": sponsor.lower()}).scalar() or 0)
+
+
+def stranded_total_wei(db: Session) -> int:
+    """patch_invite_reconcile: VSP that may be in escrow for attempts that never became invitations (a transfer
+    was sent; the row is not yet settled either way)."""
+    rows = db.execute(sql_text("SELECT amount_wei FROM invite_code WHERE status IN ('pending', 'unconfirmed') "
+                               "AND escrow_tx IS NOT NULL AND refund_tx IS NULL")).all()
+    return sum(int(r[0]) for r in rows)
 
 
 def open_total_wei(db: Session) -> int:
@@ -426,6 +454,88 @@ def _close_attempt(db: Session, h: str, status: str, tx_hash) -> None:
         db.rollback()
 
 
+def _note_sent(db: Session, h: str, tx_hash: str) -> None:
+    """patch_invite_reconcile: the transfer for this attempt has been sent; keep its hash on the pending row."""
+    db.execute(sql_text("UPDATE invite_code SET escrow_tx = :tx WHERE code_hash = :h AND status = 'pending'"),
+               {"tx": tx_hash, "h": h})
+    db.commit()
+
+
+STRANDED_AFTER_S = int(os.getenv("INVITE_STRANDED_AFTER_S", "900"))
+
+
+def _receipt_status(tx_hash: str):
+    """1 or 0 once the transaction is mined, None while it is not known. Replaced in tests."""
+    from relay_wallet import w3
+    try:
+        r = w3.eth.get_transaction_receipt(tx_hash)
+    except Exception:
+        return None
+    return None if r is None else int(r.status)
+
+
+def reconcile_stranded(db: Session, older_than_s: int | None = None) -> dict:
+    """patch_invite_reconcile (report of 2026-12-23): settle the attempts that never became invitations.
+
+    An attempt's row is written before the sponsor's VSP moves. If the process stops between the transfer and
+    the row's last update, or the receipt is not seen in time, the row stays 'pending' or 'unconfirmed' and
+    nothing looked at it again: VSP could sit in escrow with no code issued and no record that it was owed.
+
+    For each such row older than `older_than_s`:
+      no transfer was sent           -> 'failed' (nothing moved)
+      the transfer reverted          -> 'failed' (nothing moved)
+      the transfer confirmed         -> the VSP is returned to the sponsor (the code was never given to
+                                        anyone), the row is 'failed' with the refund hash on it
+      the transfer is not yet known  -> left for the next sweep
+    A row is claimed with a conditional update before anything is paid, so two sweeps cannot both pay."""
+    age = STRANDED_AFTER_S if older_than_s is None else int(older_than_s)
+    cutoff = _now() - timedelta(seconds=age)
+    rows = db.execute(sql_text("SELECT * FROM invite_code WHERE status IN ('pending', 'unconfirmed') "
+                               "AND refund_tx IS NULL AND created_at < :t"), {"t": cutoff}).all()
+    out = {"failed": 0, "returned": 0, "waiting": 0}
+    for r in rows:
+        row = _row(r)
+        h, tx = row["code_hash"], row.get("escrow_tx")
+        status = _receipt_status(tx) if tx else 0
+        if status is None:
+            out["waiting"] += 1
+            continue
+        if status == 0:
+            n = db.execute(sql_text("UPDATE invite_code SET status = 'failed', closed_at = :now WHERE code_hash = :h "
+                                    "AND status IN ('pending', 'unconfirmed') AND refund_tx IS NULL"),
+                           {"now": _now(), "h": h}).rowcount
+            db.commit()
+            out["failed"] += 1 if n == 1 else 0
+            continue
+        # the sponsor's VSP is in escrow and no one holds the code: claim the row, then pay it back
+        n = db.execute(sql_text("UPDATE invite_code SET status = 'failed', closed_at = :now, refund_tx = 'returning' "
+                                "WHERE code_hash = :h AND status IN ('pending', 'unconfirmed') AND refund_tx IS NULL"),
+                       {"now": _now(), "h": h}).rowcount
+        db.commit()
+        if n != 1:
+            continue
+        try:
+            paid = escrow_pay(row["sponsor"], int(row["amount_wei"]))
+        except PayoutUnconfirmed as u:
+            _record_refund(db, h, u.tx_hash)
+            logger.error("invites: return %s of stranded attempt %s sent but UNCONFIRMED; reconcile by hand", u.tx_hash, h[:12])
+            out["returned"] += 1
+            continue
+        except Exception:
+            # nothing moved: put the row back as it was so the next sweep tries again
+            db.execute(sql_text("UPDATE invite_code SET status = 'unconfirmed', closed_at = NULL, refund_tx = NULL "
+                                "WHERE code_hash = :h AND status = 'failed' AND refund_tx = 'returning'"), {"h": h})
+            db.commit()
+            logger.error("invites: could not return stranded attempt %s; will retry", h[:12], exc_info=True)
+            out["waiting"] += 1
+            continue
+        _record_refund(db, h, paid)
+        logger.warning("invites: returned %s wei to %s for stranded attempt %s (tx %s)", row["amount_wei"],
+                       row["sponsor"], h[:12], paid)
+        out["returned"] += 1
+    return out
+
+
 @router.post("/api/invites")
 def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
     try:
@@ -441,7 +551,7 @@ def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "Permit owner must be an address")
     if not valid_post_id(body.post_id):  # patch_invite_row_first: refused before anything is spent or moved
         raise HTTPException(400, "post_id is not a valid post")
-    if open_count(db, sponsor) >= INVITE_MAX_OUTSTANDING:
+    if held_slots(db, sponsor) >= INVITE_MAX_OUTSTANDING:
         raise HTTPException(429, f"You already have {INVITE_MAX_OUTSTANDING} open invitations; revoke or wait for some to be redeemed")
     # patch_invite_metered: issuing spends relay gas and pays no fee — it stops when the relay is paused or over budget,
     # and one sponsor gets a few an hour
@@ -471,6 +581,16 @@ def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
         "VALUES (:h, :s, :a, :c, :e, NULL, 'pending', :p)"),
         {"h": h, "s": sponsor, "a": str(amount_wei), "c": _now(), "e": expires, "p": body.post_id})
     db.commit()
+    # patch_invite_reconcile (report of 2026-12-23): the limits are measured again now that this attempt's row is
+    # on record. Checked only before the insert, requests sent together each read the same counts and all passed.
+    # Measured after it, each sees the others: sent together they may all be refused, never all admitted.
+    if held_slots(db, sponsor) > INVITE_MAX_OUTSTANDING:
+        _close_attempt(db, h, "failed", None)
+        raise HTTPException(429, f"You already have {INVITE_MAX_OUTSTANDING} open invitations; revoke or wait for some to be redeemed")
+    if INVITE_MAX_PER_HOUR > 0 and issued_last_hour(db, sponsor) > INVITE_MAX_PER_HOUR:
+        _close_attempt(db, h, "failed", None)
+        raise HTTPException(429, f"You can issue {INVITE_MAX_PER_HOUR} invitations an hour; try again later")
+    _token_sent = _on_sent.set(lambda sent: _note_sent(db, h, sent))
     try:
         tx = escrow_pull(sponsor, amount_wei, body.permit)
     except EscrowUnconfirmed as e:
@@ -479,9 +599,15 @@ def invites_issue(body: IssueIn, db: Session = Depends(get_db)):
     except Exception:
         _close_attempt(db, h, "failed", None)
         raise
-    db.execute(sql_text("UPDATE invite_code SET status = 'open', escrow_tx = :tx WHERE code_hash = :h AND status = 'pending'"),
-               {"tx": tx, "h": h})
+    finally:
+        _on_sent.reset(_token_sent)
+    opened = db.execute(sql_text("UPDATE invite_code SET status = 'open', escrow_tx = :tx WHERE code_hash = :h AND status = 'pending'"),
+                        {"tx": tx, "h": h}).rowcount
     db.commit()
+    if opened != 1:
+        # the attempt was settled by the reconciler while this request was still waiting: no code is handed out
+        raise HTTPException(502, f"The escrow transfer confirmed late (tx {tx}) and the attempt had been closed. "
+                                 "No invitation was created; any VSP that reached escrow is returned automatically.")
     _tx_log(db, tx, sponsor, "invite_escrow", amount)
     funnel_count(db, "invite_issued")  # patch_funnel
     return {"code": code, "code_hash": h, "amount_vsp": _vsp(amount_wei), "expires_at": _iso(expires), "escrow_tx": tx,
@@ -596,8 +722,10 @@ def invites_list(sponsor: str = Query(...), db: Session = Depends(get_db)):
 def invites_escrow(db: Session = Depends(get_db)):
     """Reconcile: the escrow wallet must hold at least the open total (it may hold more: legacy fee VSP)."""
     open_wei = open_total_wei(db)
+    stranded_wei = stranded_total_wei(db)  # patch_invite_reconcile: owed too, until the reconciler settles them
     bal = vsp_balance(escrow_address())
-    return {"escrow_address": escrow_address(), "open_vsp": _vsp(open_wei), "escrow_balance_vsp": _vsp(bal), "covered": bal >= open_wei}
+    return {"escrow_address": escrow_address(), "open_vsp": _vsp(open_wei), "unsettled_vsp": _vsp(stranded_wei),
+            "escrow_balance_vsp": _vsp(bal), "covered": bal >= open_wei + stranded_wei}
 
 
 def _tx_log(db: Session, tx_hash: str, user: str, action: str, amount_vsp: Decimal) -> None:

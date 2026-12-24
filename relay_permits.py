@@ -84,6 +84,27 @@ def has_means(balance_wei: int, held_wei: int) -> bool:
     return int(balance_wei) > 0 or int(held_wei) > 0
 
 
+# patch_relay_known_actions (report of 2026-12-23): the calls a permit may accompany. A permit is paid for
+# before the action can be simulated, so it is only sent with an action whose needs are known and were checked:
+# an unknown function on an allowed contract used to get its permits paid and then fail its simulation.
+PERMIT_SELECTORS = frozenset({SEL_CREATE_CLAIM, SEL_CREATE_LINK, SEL_STAKE, SEL_SET_STAKE, SEL_WITHDRAW})
+
+
+def permit_refusal(selector: str, balance_wei: int, held_wei: int, pull_wei: int):
+    """Why the relay will not pay for a permit with this call, or None when it will. `pull_wei` is what
+    the action takes from the wallet (action_pull_wei), `held_wei` the wallet's stake on the post."""
+    if (selector or "").lower() not in PERMIT_SELECTORS:
+        return "A permit can only accompany creating a claim or link, or a staking action."
+    if not has_means(balance_wei, held_wei):
+        return ("This wallet holds no VSP and has no stake on this post, so there is nothing "
+                "a permit could be used for.")
+    if int(pull_wei) > 0 and int(balance_wei) < int(pull_wei):
+        return "This wallet holds less VSP than the action takes."
+    if int(pull_wei) == 0 and int(held_wei) == 0:
+        return "This wallet has no stake on this post to change."
+    return None
+
+
 def quoted_gas_price_wei(base_fee_wei: int, suggested_priority_wei: int, priority_floor_wei: int) -> int:
     """The price tx_signer pays: base fee + max(1.5 x suggested priority, the floor)."""
     return int(base_fee_wei) + max(int(suggested_priority_wei) * 150 // 100, int(priority_floor_wei))

@@ -78,6 +78,8 @@ def check_similar_claims(
         "AND (ct.embedding <=> (:q)::vector) <= :maxdist "
         "ORDER BY ct.embedding <=> (:q)::vector LIMIT :k"
     ), {"q": qv, "maxdist": maxdist, "k": top_k}).fetchall()
+    import claim_hide
+    rows = claim_hide.visible(db, rows)  # patch_hide_any_case: a score alone would confirm a hidden text
     matches = [{
         "post_id": r[0], "text": r[1], "similarity": round(float(r[2]), 4),
         "level": "high" if float(r[2]) >= HIGH_THRESHOLD else "medium",
@@ -201,6 +203,8 @@ def match_batch(body: dict, request: Request, db: Session = Depends(get_db)) -> 
             "WHERE ct.embedding IS NOT NULL AND (ct.embedding <=> (:q)::vector) <= :maxdist "
             "ORDER BY ct.embedding <=> (:q)::vector LIMIT :k"
         ), {"q": qv, "maxdist": maxdist, "k": fetch}).fetchall()
+        import claim_hide
+        rows = claim_hide.visible(db, rows)  # patch_hide_any_case
         if not rows:
             continue
         matches = [{

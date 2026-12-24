@@ -150,7 +150,8 @@ def _all_claims(db: Session) -> List[Tuple[int, str]]:
     except Exception as e:
         logger.warning("locate: corpus lookup failed: %s", e)
         return []
-    return [(int(r[0]), r[1] or "") for r in rows]
+    import claim_hide
+    return [(int(r[0]), r[1] or "") for r in claim_hide.visible(db, rows)]  # patch_hide_any_case
 
 
 def _candidate_claims(db: Session, phrases: List[str]) -> List[Tuple[int, str]]:
@@ -191,7 +192,8 @@ def _candidate_claims(db: Session, phrases: List[str]) -> List[Tuple[int, str]]:
     except Exception as e:
         logger.warning("locate: candidate lookup failed: %s", e)
         return []
-    return [(int(r[0]), r[1] or "") for r in rows]
+    import claim_hide
+    return [(int(r[0]), r[1] or "") for r in claim_hide.visible(db, rows)]  # patch_hide_any_case
 
 
 # ── Stage 2: lexical containment ───────────────────────────────────
