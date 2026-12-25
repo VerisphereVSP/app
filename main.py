@@ -116,22 +116,13 @@ async def lifespan(app):
     # by the escrow (relay) signer, which only the API process holds; the list/peek routes also sweep lazily.
     async def _invite_expiry_sweep():
         await _aio.sleep(120)
-        from db import get_session_factory
-        from invites import expire_due
+        from invites import sweep_once
         while True:
             try:
-                db = get_session_factory()()
-                try:
-                    n = expire_due(db)
-                    if n:
-                        print(f"invites: refunded {n} expired invitation(s)")
-                    # patch_invite_reconcile: attempts that never became invitations are settled here too
-                    from invites import reconcile_stranded
-                    r = reconcile_stranded(db)
-                    if r["failed"] or r["returned"] or r["waiting"]:
-                        print(f"invites: stranded attempts — closed {r['failed']}, returned {r['returned']}, waiting {r['waiting']}")
-                finally:
-                    db.close()
+                # patch_invite_sweep_off_loop (report of 2026-12-25): the sweep sends refunds and waits for their
+                # receipts. Called here directly it held the event loop for all of that, and the API answered
+                # nothing meanwhile. It runs on a worker thread; the loop only waits for it.
+                await _aio.to_thread(sweep_once)
             except Exception as e:
                 print(f"invite expiry sweep error: {e}")
             await _aio.sleep(3600)

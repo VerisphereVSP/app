@@ -77,7 +77,7 @@ _VSP_FEE_ABI = [
 
 def _detect_tx_type(calldata_hex, to_addr):
     """Detect transaction type and value from calldata."""
-    sel = calldata_hex[:8]
+    sel = calldata_hex[:8].lower()  # patch_relay_selector_case
     tx_type = "unknown"
     tx_value_vsp = 0
     if sel == "84c08ed3":  # createClaim(string)
@@ -209,7 +209,7 @@ class ForwardRequestPayload(BaseModel):
     gas: int
     nonce: int
     deadline: int
-    data: str
+    data: str = Field(max_length=int(os.getenv("RELAY_MAX_DATA_CHARS", "16384")))  # patch_claim_length_before_moderation
 
 
 class PermitPayload(BaseModel):
@@ -556,6 +556,11 @@ def _moderate_claim(calldata_hex: str) -> None:
         if selector.lower() != CREATE_CLAIM_SELECTOR:
             return  # Not a createClaim call, skip moderation
         claim_text = _decode_claim_text(calldata_hex)
+        # patch_claim_length_before_moderation (report of 2026-12-25): the registry refuses a claim longer than
+        # this, so there is nothing to moderate. Sent on regardless, an oversized text made the provider reject
+        # the request, and five of those opened the moderation breaker for everyone.
+        if relay_permits.claim_too_long(claim_text):
+            raise HTTPException(400, f"Claim text is longer than {relay_permits.MAX_CLAIM_BYTES} bytes.")
         result = check_content(claim_text)
         if getattr(result, "unavailable", False):
             raise HTTPException(503, "Moderation temporarily unavailable - please retry shortly.")
@@ -684,7 +689,7 @@ async def estimate_fee(to: str, calldata: str, from_: str | None = Query(None, a
     the user signs. Shown by the client; the client sends it back as
     fee_quote_vsp and is never charged more than it displayed."""
     from config import RELAY_FEE_COLLECT_GAS, RELAY_FEE_FORWARD_OVERHEAD_GAS
-    calldata_hex = calldata.removeprefix("0x")
+    calldata_hex = calldata.removeprefix("0x").lower()  # patch_relay_selector_case
     try:
         calldata_bytes = bytes.fromhex(calldata_hex)
     except ValueError:
@@ -778,7 +783,12 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         fwd = _get_forwarder()
         req = body.request
         sig_bytes = bytes.fromhex(body.signature.removeprefix("0x"))
-        calldata_hex = req.data.removeprefix("0x")
+        # patch_relay_selector_case (report of 2026-12-25): hex is the same call in either letter case, and the
+        # checks below compare it with lowercase selectors. One of them did not lowercase first: a createClaim
+        # written 84C08ED3… skipped the duplicate check and had its permit paid. The calldata is lowercased once,
+        # here, so no comparison further down depends on how the sender wrote it. (What is signed and executed
+        # is the bytes of req.data, which letter case does not change.)
+        calldata_hex = req.data.removeprefix("0x").removeprefix("0X").lower()
 
         request_data = (
             Web3.to_checksum_address(req.from_),
@@ -862,7 +872,7 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         # and fed no throttle.
         is_create = (
             req.to.lower() == POST_REGISTRY_ADDRESS.lower()
-            and calldata_hex[:8] == CREATE_CLAIM_SELECTOR
+            and calldata_hex[:8].lower() == CREATE_CLAIM_SELECTOR
         )
         if is_create:
             dup = _check_duplicate_claim(calldata_hex, req.from_, db)

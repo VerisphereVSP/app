@@ -105,6 +105,14 @@ def permit_refusal(selector: str, balance_wei: int, held_wei: int, pull_wei: int
     return None
 
 
+MAX_CLAIM_BYTES = 1000  # PostRegistry.MAX_CLAIM_LENGTH
+
+
+def claim_too_long(text: str) -> bool:
+    """patch_claim_length_before_moderation: longer, in bytes, than the registry accepts."""
+    return len((text or "").encode("utf-8")) > MAX_CLAIM_BYTES
+
+
 def quoted_gas_price_wei(base_fee_wei: int, suggested_priority_wei: int, priority_floor_wei: int) -> int:
     """The price tx_signer pays: base fee + max(1.5 x suggested priority, the floor)."""
     return int(base_fee_wei) + max(int(suggested_priority_wei) * 150 // 100, int(priority_floor_wei))
