@@ -396,3 +396,12 @@ class TestSweepOffTheLoop:
         body = src[src.index("def expire_due("):src.index("def sweep_once(")]
         assert "status = 'open' AND expires_at <= :now" in body and "LIMIT :n" in body
         assert "SELECT * FROM invite_code WHERE status = 'open'\")" not in body
+
+
+def test_the_locate_log_carries_counts_and_no_page_title():
+    """patch_locate_log_no_title"""
+    src = (ROOT / "claim_locate.py").read_text(encoding="utf-8")
+    call = src[src.index('        "locate: %d sentences -> %d candidates'):]
+    call = call[:call.index("    )")]
+    assert "title" not in call and "url" not in call
+    assert "\"locate: '%s'" not in src
