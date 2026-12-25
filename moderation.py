@@ -16,6 +16,7 @@ The chain itself is unmoderated — this is app-layer policy only.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import json
 import secrets
@@ -116,6 +117,29 @@ def _circuit_breaker_check() -> bool:
     return True
 
 
+# patch_claim_length_before_moderation (report of 2026-12-25)
+MODERATION_MAX_CHARS = int(os.getenv("MODERATION_MAX_CHARS", "4000"))
+_REQUEST_FAULT_CODES = (400, 413, 422)
+_REQUEST_FAULT_WORDS = ("context_length", "context length", "maximum context", "prompt is too long", "too many tokens",
+                        "request too large", "invalid_request_error", "string too long")
+
+
+def provider_is_down(exc: BaseException) -> bool:
+    """Does this failed call say the provider is unavailable? The breaker exists for that and nothing else. A
+    call the provider refused BECAUSE OF WHAT WAS SENT (too long, malformed) says nothing about the provider:
+    counted, five such texts opened the breaker and refused claim creation for everyone."""
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    try:
+        if code is not None and int(code) in _REQUEST_FAULT_CODES:
+            return False
+    except (TypeError, ValueError):
+        pass
+    text = str(exc).lower()
+    return not any(w in text for w in _REQUEST_FAULT_WORDS)
+
+
 def _circuit_breaker_record_failure():
     """Record an LLM failure. Trip breaker if threshold exceeded."""
     global _circuit_open, _circuit_open_until
@@ -170,7 +194,8 @@ def _llm_check(text: str) -> ModerationResult:
         )
     except Exception as e:
         logger.warning(f"LLM moderation failed (failing closed): {e}")
-        _circuit_breaker_record_failure()
+        if provider_is_down(e):  # patch_claim_length_before_moderation
+            _circuit_breaker_record_failure()
         return ModerationResult(allowed=False, reason="Moderation temporarily unavailable - please retry shortly.", unavailable=True)
 
     try:
@@ -230,6 +255,11 @@ def check_content(text: str, use_llm: bool = True) -> ModerationResult:
     """
     if not text or not text.strip():
         return ModerationResult(allowed=True)
+
+    # patch_claim_length_before_moderation: nothing this long is posted through the app; it is refused here and
+    # never sent to the provider
+    if len(text) > MODERATION_MAX_CHARS:
+        return ModerationResult(allowed=False, reason="Text is too long to check.")
 
     # Tier 1: fast keyword check
     reason = _fast_check(text)

@@ -267,3 +267,132 @@ class TestPermitsOnlyWithAKnownAction:
         flow = src[src.index("_moderate_claim(calldata_hex)  # Content moderation gate"):]
         assert flow.index("dup = _check_duplicate_claim(") < flow.index("for _name, _permit in _permits_to_send(body, calldata_hex):")
         assert src.count("dup = _check_duplicate_claim(") == 1
+
+
+# ── reports of 2026-12-25 ───────────────────────────────────────────────────────────────────────────────────────
+class TestSelectorCase:
+    """patch_relay_selector_case: the duplicate check was skipped for a createClaim written with an uppercase selector."""
+
+    def test_the_calldata_is_lowercased_once_where_it_enters_the_flow(self):
+        src = (ROOT / "relay.py").read_text(encoding="utf-8")
+        assert 'calldata_hex = req.data.removeprefix("0x").removeprefix("0X").lower()' in src
+        assert 'calldata_hex = calldata.removeprefix("0x").lower()' in src
+        import re
+        for m in re.finditer(r"calldata_hex\[:8\][^\n]*", src):          # no comparison is left to the sender's spelling
+            line = m.group(0)
+            assert ".lower()" in line or "==" not in line and "!=" not in line, line
+
+    def test_the_pure_rules_already_ignore_case(self):
+        up = rp.SEL_CREATE_CLAIM.upper() + "00" * 32
+        assert rp.selector_of(up) == rp.SEL_CREATE_CLAIM
+        assert rp.permit_refusal(rp.selector_of(up), 2 * V, 0, 1 * V) is None
+
+    def test_the_type_label_ignores_case(self):
+        src = (ROOT / "relay.py").read_text(encoding="utf-8")
+        assert "sel = calldata_hex[:8].lower()" in src[src.index("def _detect_tx_type("):src.index("def _detect_tx_type(") + 400]
+
+
+class TestClaimLengthBeforeModeration:
+    """patch_claim_length_before_moderation"""
+
+    def test_the_limit_is_the_registrys_and_is_in_bytes(self):
+        assert rp.MAX_CLAIM_BYTES == 1000
+        assert not rp.claim_too_long("x" * 1000) and rp.claim_too_long("x" * 1001)
+        assert rp.claim_too_long("\u00e9" * 501) and not rp.claim_too_long("\u00e9" * 500)   # two bytes each
+        assert not rp.claim_too_long("")
+
+    def test_an_oversized_claim_is_refused_before_the_provider_is_called(self):
+        src = (ROOT / "relay.py").read_text(encoding="utf-8")
+        body = src[src.index("def _moderate_claim("):src.index('@router.get("/api/relay/nonce/{address}")')]
+        assert body.index("relay_permits.claim_too_long(claim_text)") < body.index("check_content(claim_text)")
+        assert "raise HTTPException(400, f\"Claim text is longer than" in body
+
+    def test_the_request_model_limits_calldata(self):
+        src = (ROOT / "relay.py").read_text(encoding="utf-8")
+        model = src[src.index("class ForwardRequestPayload(BaseModel):"):src.index("class ForwardRequestPayload(BaseModel):") + 500]
+        assert 'data: str = Field(max_length=int(os.getenv("RELAY_MAX_DATA_CHARS", "16384")))' in model
+
+    def test_a_rejected_request_does_not_count_toward_the_breaker(self, monkeypatch):
+        import moderation as m
+        import llm_provider
+
+        class Rejected(Exception):
+            status_code = 400
+
+        def too_long(**kw):
+            raise Rejected("context_length_exceeded: this model's maximum context length is 128000 tokens")
+        monkeypatch.setattr(llm_provider, "complete", too_long)
+        monkeypatch.setattr(m, "_circuit_failures", [])
+        monkeypatch.setattr(m, "_circuit_open", False)
+        for _ in range(8):
+            r = m.check_content("an ordinary sentence that passes the keyword filter")
+            assert r.unavailable and not r.allowed                             # still fails closed for this text
+        assert m._circuit_failures == [] and m._circuit_open is False          # and the breaker has not moved
+
+    def test_a_provider_that_is_down_still_counts(self, monkeypatch):
+        import moderation as m
+        import llm_provider
+
+        def down(**kw):
+            raise TimeoutError("timed out")
+        monkeypatch.setattr(llm_provider, "complete", down)
+        monkeypatch.setattr(m, "_circuit_failures", [])
+        monkeypatch.setattr(m, "_circuit_open", False)
+        for _ in range(m._CIRCUIT_BREAKER_THRESHOLD):
+            m.check_content("an ordinary sentence that passes the keyword filter")
+        assert m._circuit_open is True
+        monkeypatch.setattr(m, "_circuit_open", False)
+
+    def test_which_failures_say_the_provider_is_down(self):
+        import moderation as m
+
+        class E(Exception):
+            def __init__(self, msg, code=None):
+                super().__init__(msg); self.status_code = code
+        assert m.provider_is_down(TimeoutError("timed out")) and m.provider_is_down(E("overloaded", 529))
+        assert m.provider_is_down(E("rate limited", 429)) and m.provider_is_down(E("bad gateway", 502))
+        assert not m.provider_is_down(E("bad request", 400)) and not m.provider_is_down(E("payload too large", 413))
+        assert not m.provider_is_down(E("prompt is too long: 250000 tokens > 200000 maximum"))
+
+    def test_moderation_itself_refuses_very_long_text_without_a_call(self, monkeypatch):
+        import moderation as m
+        import llm_provider
+        monkeypatch.setattr(llm_provider, "complete", lambda **kw: (_ for _ in ()).throw(AssertionError("called")))
+        r = m.check_content("word " * 2000)
+        assert not r.allowed and not r.unavailable
+
+
+class TestSweepOffTheLoop:
+    """patch_invite_sweep_off_loop"""
+
+    def test_the_api_process_runs_the_sweep_on_a_thread(self):
+        src = (ROOT / "main.py").read_text(encoding="utf-8")
+        body = src[src.index("async def _invite_expiry_sweep():"):src.index("_aio.create_task(_invite_expiry_sweep())")]
+        assert "await _aio.to_thread(sweep_once)" in body
+        assert "expire_due(" not in body and "reconcile_stranded(" not in body
+
+    def test_the_loop_stays_responsive_while_a_sweep_blocks(self):
+        import asyncio
+        import time
+
+        def slow_sweep():
+            time.sleep(0.5)
+
+        async def run():
+            beats, stop = [], False
+
+            async def heartbeat():
+                while not stop:
+                    beats.append(time.monotonic()); await asyncio.sleep(0.01)
+            task = asyncio.create_task(heartbeat())
+            await asyncio.sleep(0.03)
+            await asyncio.to_thread(slow_sweep)
+            stop = True; task.cancel()
+            return max(b - a for a, b in zip(beats, beats[1:]))
+        assert asyncio.run(run()) < 0.2
+
+    def test_only_due_rows_are_read_and_no_more_than_the_limit(self):
+        src = (ROOT / "invites.py").read_text(encoding="utf-8")
+        body = src[src.index("def expire_due("):src.index("def sweep_once(")]
+        assert "status = 'open' AND expires_at <= :now" in body and "LIMIT :n" in body
+        assert "SELECT * FROM invite_code WHERE status = 'open'\")" not in body

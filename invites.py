@@ -378,8 +378,11 @@ def _refund(db: Session, row: dict, status: str) -> tuple[str, bool]:
 
 def expire_due(db: Session, limit: int = 50) -> int:
     """Refund open codes past their expiry. Called by the worker hourly and lazily by the list/peek routes."""
-    rows = db.execute(sql_text("SELECT * FROM invite_code WHERE status = 'open'")).all()
+    # patch_invite_sweep_off_loop (report of 2026-12-25): only the rows that are due, oldest first, and no more
+    # than one sweep handles. It used to load every open invitation each time.
     now = _now(); n = 0
+    rows = db.execute(sql_text("SELECT * FROM invite_code WHERE status = 'open' AND expires_at <= :now "
+                               "ORDER BY expires_at LIMIT :n"), {"now": now, "n": int(limit)}).all()
     for r in rows:
         row = _row(r)
         if _as_dt(row["expires_at"]) <= now:
@@ -396,6 +399,24 @@ def expire_due(db: Session, limit: int = 50) -> int:
             if n >= limit:
                 break
     return n
+
+
+def sweep_once() -> dict:
+    """patch_invite_sweep_off_loop: one pass of the hourly sweep, with its own database session: refund what has
+    expired, then settle the attempts that never became invitations. Blocking (it waits for receipts): the API
+    process runs it on a worker thread."""
+    from db import get_session_factory
+    db = get_session_factory()()
+    try:
+        n = expire_due(db)
+        if n:
+            print(f"invites: refunded {n} expired invitation(s)")
+        r = reconcile_stranded(db)
+        if r["failed"] or r["returned"] or r["waiting"]:
+            print(f"invites: stranded attempts — closed {r['failed']}, returned {r['returned']}, waiting {r['waiting']}")
+        return {"expired": n, **r}
+    finally:
+        db.close()
 
 
 # ── routes ───────────────────────────────────────────────────────────────────────────────────────────
