@@ -435,10 +435,12 @@ def locate_claims(
             "claim": summary,
         })
 
+    # patch_locate_log_no_title: counts only. The page's title used to be written here; with the address a server
+    # log already holds, that was a record of what someone was reading.
     logger.info(
-        "locate: '%s' %d sentences -> %d candidates, %d kept, %d groups "
+        "locate: %d sentences -> %d candidates, %d kept, %d groups "
         "(lex=%d vec=%d)",
-        title or "?", len(sentences), len(candidates), len(kept), len(groups),
+        len(sentences), len(candidates), len(kept), len(groups),
         len(lexical), len(vector),
     )
     return {"groups": groups, "fluff": [], "anchored": anchored}  # patch_locate_anchors: how many sentences leaned on the page
