@@ -476,6 +476,12 @@ def _record_chain_tx_for_event(db, w3, e, internal_addrs, fee_summary=None):
 
 # ── Canonical write helpers (no commits — caller manages transaction) ──
 
+# patch_indexer_savepoints (report of 2026-12-25). _SAVEPOINTS:
+# The poll applies a block range and advances the cursor in ONE transaction. Several steps inside it are
+# best-effort: they catch their own errors so that a failure there does not stop the range. In Postgres that
+# was not what happened: a statement that fails poisons the whole transaction, every later statement is refused,
+# the cursor write with them, and the same range is tried again, for ever if the failure repeats. Each
+# best-effort step that writes now does so inside a SAVEPOINT, so its failure undoes that step and nothing else.
 def _index_user_stake_canonical(db: Session, se, user_address: str, post_id: int):
     """Write a single user's stake position on a post. No commit."""
     addr = Web3.to_checksum_address(user_address)
@@ -498,24 +504,26 @@ def _index_user_stake_canonical(db: Session, se, user_address: str, post_id: int
             # APRs downstream via daily-compounded inflation.
             pos_weight = (lot_info[4] if len(lot_info) >= 5 else lot_info[3]) / 1e18
 
-            if amount > 0:
-                db.execute(sql_text("""
-                    INSERT INTO chain_user_stake (user_address, post_id, side, amount, weighted_position,
-                                                   entry_epoch, tranche, position_weight, indexed_at)
-                    VALUES (:addr, :pid, :side, :amt, :wp, :ee, :tr, :pw, now())
-                    ON CONFLICT (user_address, post_id, side) DO UPDATE SET
-                        amount = :amt, weighted_position = :wp,
-                        tranche = :tr, position_weight = :pw, indexed_at = now()
-                """), {
-                    "addr": user_address.lower(), "pid": post_id, "side": side,
-                    "amt": amount, "wp": weighted_pos, "ee": entry_epoch,
-                    "tr": 0, "pw": pos_weight,
-                })
-            else:
-                db.execute(sql_text("""
-                    DELETE FROM chain_user_stake
-                    WHERE user_address = :addr AND post_id = :pid AND side = :side
-                """), {"addr": user_address.lower(), "pid": post_id, "side": side})
+            # patch_indexer_savepoints: see _SAVEPOINTS below
+            with db.begin_nested():
+                if amount > 0:
+                    db.execute(sql_text("""
+                        INSERT INTO chain_user_stake (user_address, post_id, side, amount, weighted_position,
+                                                       entry_epoch, tranche, position_weight, indexed_at)
+                        VALUES (:addr, :pid, :side, :amt, :wp, :ee, :tr, :pw, now())
+                        ON CONFLICT (user_address, post_id, side) DO UPDATE SET
+                            amount = :amt, weighted_position = :wp,
+                            tranche = :tr, position_weight = :pw, indexed_at = now()
+                    """), {
+                        "addr": user_address.lower(), "pid": post_id, "side": side,
+                        "amt": amount, "wp": weighted_pos, "ee": entry_epoch,
+                        "tr": 0, "pw": pos_weight,
+                    })
+                else:
+                    db.execute(sql_text("""
+                        DELETE FROM chain_user_stake
+                        WHERE user_address = :addr AND post_id = :pid AND side = :side
+                    """), {"addr": user_address.lower(), "pid": post_id, "side": side})
 
         except Exception as e:
             logger.warning("Failed to index user stake %s post %d side %d: %s",
@@ -535,9 +543,10 @@ def _embed_claim_text(db: Session, post_id: int, claim_text: str) -> None:
     embedding-provider outage must never stall chain indexing.
     """
     try:
-        row = db.execute(sql_text(
-            "SELECT embedding IS NULL FROM chain_claim_text WHERE post_id = :pid"
-        ), {"pid": post_id}).fetchone()
+        with db.begin_nested():  # patch_indexer_savepoints
+            row = db.execute(sql_text(
+                "SELECT embedding IS NULL FROM chain_claim_text WHERE post_id = :pid"
+            ), {"pid": post_id}).fetchone()
     except Exception:
         return
     # The upsert above nulls the vector whenever the text changes, so a non-null
@@ -553,9 +562,10 @@ def _embed_claim_text(db: Session, post_id: int, claim_text: str) -> None:
         return
 
     try:
-        db.execute(sql_text(
-            "UPDATE chain_claim_text SET embedding = (:v)::vector WHERE post_id = :pid"
-        ), {"v": "[" + ",".join(str(float(x)) for x in vec) + "]", "pid": post_id})
+        with db.begin_nested():  # patch_indexer_savepoints
+            db.execute(sql_text(
+                "UPDATE chain_claim_text SET embedding = (:v)::vector WHERE post_id = :pid"
+            ), {"v": "[" + ",".join(str(float(x)) for x in vec) + "]", "pid": post_id})
     except Exception as e:
         logger.debug("Could not store embedding for claim %d: %s", post_id, e)
 
@@ -662,17 +672,18 @@ def index_post_canonical(
                 is_moderated = not check_content_fast(claim_text).allowed
             except Exception:
                 is_moderated = False
-            db.execute(sql_text("""
-                INSERT INTO chain_claim_text (post_id, claim_text, indexed_at)
-                VALUES (:pid, :txt, now())
-                ON CONFLICT (post_id) DO UPDATE SET
-                    claim_text = :txt, is_moderated = :mod, indexed_at = now(),
-                    -- An embedding describes the text it was computed from, so
-                    -- edited text invalidates it. NULL means "needs embedding".
-                    embedding = CASE
-                        WHEN chain_claim_text.claim_text IS DISTINCT FROM EXCLUDED.claim_text
-                        THEN NULL ELSE chain_claim_text.embedding END
-            """), {"pid": post_id, "txt": claim_text, "mod": is_moderated})
+            with db.begin_nested():  # patch_indexer_savepoints
+                db.execute(sql_text("""
+                    INSERT INTO chain_claim_text (post_id, claim_text, indexed_at)
+                    VALUES (:pid, :txt, now())
+                    ON CONFLICT (post_id) DO UPDATE SET
+                        claim_text = :txt, is_moderated = :mod, indexed_at = now(),
+                        -- An embedding describes the text it was computed from, so
+                        -- edited text invalidates it. NULL means "needs embedding".
+                        embedding = CASE
+                            WHEN chain_claim_text.claim_text IS DISTINCT FROM EXCLUDED.claim_text
+                            THEN NULL ELSE chain_claim_text.embedding END
+                """), {"pid": post_id, "txt": claim_text, "mod": is_moderated})
         except Exception as e:
             logger.debug("Could not index claim text for post %d: %s", post_id, e)
             claim_text = None
@@ -718,20 +729,22 @@ def index_global_stats_canonical(db: Session):
 
         try:
             decay_rate = se.functions.sMaxDecayRateRay().call()
-            db.execute(sql_text("""
-                INSERT INTO chain_global (key, value_num, updated_at)
-                VALUES ('smax_decay_rate_ray', :val, now())
-                ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
-            """), {"val": decay_rate / 1e18})
+            with db.begin_nested():  # patch_indexer_savepoints
+                db.execute(sql_text("""
+                    INSERT INTO chain_global (key, value_num, updated_at)
+                    VALUES ('smax_decay_rate_ray', :val, now())
+                    ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
+                """), {"val": decay_rate / 1e18})
         except Exception:
             pass
         try:
             decay_max = se.functions.sMaxDecayMaxEpochs().call()
-            db.execute(sql_text("""
-                INSERT INTO chain_global (key, value_num, updated_at)
-                VALUES ('smax_decay_max_epochs', :val, now())
-                ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
-            """), {"val": decay_max})
+            with db.begin_nested():  # patch_indexer_savepoints
+                db.execute(sql_text("""
+                    INSERT INTO chain_global (key, value_num, updated_at)
+                    VALUES ('smax_decay_max_epochs', :val, now())
+                    ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
+                """), {"val": decay_max})
         except Exception:
             pass
 
@@ -743,16 +756,17 @@ def index_global_stats_canonical(db: Session):
             ])
             r_min_ray = rp_contract.functions.stakeIntRateMinRay().call()
             r_max_ray = rp_contract.functions.stakeIntRateMaxRay().call()
-            db.execute(sql_text("""
-                INSERT INTO chain_global (key, value_num, updated_at)
-                VALUES ('rate_min_ray', :val, now())
-                ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
-            """), {"val": r_min_ray / 1e18})
-            db.execute(sql_text("""
-                INSERT INTO chain_global (key, value_num, updated_at)
-                VALUES ('rate_max_ray', :val, now())
-                ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
-            """), {"val": r_max_ray / 1e18})
+            with db.begin_nested():  # patch_indexer_savepoints
+                db.execute(sql_text("""
+                    INSERT INTO chain_global (key, value_num, updated_at)
+                    VALUES ('rate_min_ray', :val, now())
+                    ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
+                """), {"val": r_min_ray / 1e18})
+                db.execute(sql_text("""
+                    INSERT INTO chain_global (key, value_num, updated_at)
+                    VALUES ('rate_max_ray', :val, now())
+                    ON CONFLICT (key) DO UPDATE SET value_num = :val, updated_at = now()
+                """), {"val": r_max_ray / 1e18})
         except Exception:
             pass
     except Exception as e:
@@ -849,6 +863,10 @@ def _apply_stake_deltas_best_effort(db: Session, post_ids: list) -> None:
             apply_stake_delta(db, pid, s, ch, vs)
         except Exception as e:
             logger.debug("apply_stake_delta(%d) failed: %s", pid, e)
+            try:
+                db.rollback()  # patch_indexer_savepoints: do not hand a failed transaction to the next poll
+            except Exception:
+                pass
 
 
 
@@ -961,7 +979,11 @@ def poll_events_atomic(db: Session) -> dict:
             _ct_internal = _chain_tx_internal_addresses()
             _ct_fee_summary = _compute_fee_summary_by_tx(all_events, _ct_internal)
             for _ev in all_events:
-                _record_chain_tx_for_event(db, w3, _ev, _ct_internal, _ct_fee_summary)
+                try:
+                    with db.begin_nested():  # patch_indexer_savepoints: one event's rows, or none of them
+                        _record_chain_tx_for_event(db, w3, _ev, _ct_internal, _ct_fee_summary)
+                except Exception as _ev_e:
+                    logger.warning("chain_tx write failed for one event (canonical unaffected): %s", _ev_e)
         except Exception as _ct_e:
             # chain_tx is forensic; a failure here should NOT
             # block the canonical write. Log and continue;

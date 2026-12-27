@@ -31,7 +31,8 @@ import os
 
 from web3 import Web3
 
-from tx_log import get_fees_due, waive_fees_for_failed, mark_fee_collected, mark_fee_attempt
+from tx_log import (get_fees_due, waive_fees_for_failed, mark_fee_collected, mark_fee_attempt,
+                    claim_fee, claimed_at_block, get_fees_collecting, release_fee, known_fee_hashes)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,100 @@ def find_collected(user: str, tx_hash: str, wallet=None) -> str | None:
     h = logs[0]["transactionHash"]
     h = h if isinstance(h, str) else h.hex()
     return h if h.startswith("0x") else "0x" + h
+
+
+# ── patch_fee_claim_before_send (report of 2026-12-25) ───────────────────────────────────────────────────────────
+TRANSFER_TOPIC = "0x" + Web3.keccak(text="Transfer(address,address,uint256)").hex().removeprefix("0x")
+SETTLE_AFTER_BLOCKS = int(os.getenv("RELAY_FEE_SETTLE_AFTER_BLOCKS", "150"))      # a claim younger than this may still be in flight
+SEARCH_MAX_BLOCKS = int(os.getenv("RELAY_FEE_SEARCH_MAX_BLOCKS", "400000"))       # beyond this a claimed row is left for a person
+_LOG_CHUNK = 2000                                                                  # public RPCs cap log ranges near 2048
+
+
+def _topic_addr(a: str) -> str:
+    return "0x" + Web3.to_checksum_address(a)[2:].lower().rjust(64, "0")
+
+
+def _hex(h) -> str:
+    h = h if isinstance(h, str) else h.hex()
+    return h if h.startswith("0x") else "0x" + h
+
+
+def find_collection_since(user: str, tx_hash: str, amount_wei: int, from_block: int, known: set, wallet=None,
+                          head: int | None = None) -> str | None:
+    """The transaction that collected this fee, searched from the height the row was claimed at up to the head:
+    a FeeCollected record carrying this action's hash, or (the legacy route leaves no such record) a transfer
+    of exactly this amount from the user to the treasury that no other fee row has on record. None when the
+    whole range holds neither. Raises if any part of the range cannot be read: 'not found' is only ever
+    said of a range that was read in full."""
+    from config import FEE_COLLECTOR_ADDRESS, TREASURY_ADDRESS, VSP_TOKEN_ADDRESS
+    w3 = (wallet or _wallet())[0]
+    head = int(w3.eth.block_number) if head is None else int(head)
+    start = max(0, int(from_block))
+    if head - start > SEARCH_MAX_BLOCKS:
+        raise RuntimeError(f"range {start}-{head} is longer than {SEARCH_MAX_BLOCKS} blocks")
+    known = {str(k).lower() for k in (known or ())}
+    lo = start
+    while lo <= head:
+        hi = min(head, lo + _LOG_CHUNK - 1)
+        if FEE_COLLECTOR_ADDRESS and tx_hash:
+            logs = w3.eth.get_logs({"address": Web3.to_checksum_address(FEE_COLLECTOR_ADDRESS), "fromBlock": lo, "toBlock": hi,
+                                    "topics": [FEE_COLLECTED_TOPIC, _topic_addr(user), "0x" + _ref_bytes32(tx_hash).hex()]})
+            if logs:
+                return _hex(logs[0]["transactionHash"])
+        logs = w3.eth.get_logs({"address": Web3.to_checksum_address(VSP_TOKEN_ADDRESS), "fromBlock": lo, "toBlock": hi,
+                                "topics": [TRANSFER_TOPIC, _topic_addr(user), _topic_addr(TREASURY_ADDRESS)]})
+        for lg in logs:
+            data = lg["data"]
+            data = data if isinstance(data, (bytes, bytearray)) else bytes.fromhex(str(data).removeprefix("0x"))
+            h = _hex(lg["transactionHash"])
+            if int.from_bytes(bytes(data)[:32], "big") == int(amount_wei) and h.lower() not in known:
+                return h
+        lo = hi + 1
+    return None
+
+
+def settle_claimed(db, *, find_since=None, head=None, limit: int = BATCH) -> dict:
+    """Rows left 'collecting' by a pass that did not finish: recorded as collected if the chain shows the
+    collection, due again if the chain, read in full since the claim, shows none. A row whose range cannot be
+    read stays as it is: it is never sent again on a guess."""
+    out = {"found": 0, "released": 0, "waiting": 0}
+    rows = get_fees_collecting(db, limit=limit)
+    if not rows:
+        return out
+    wallet = None
+    if head is None:
+        wallet = _wallet()
+        head = int(wallet[0].eth.block_number)
+    for row in rows:
+        at = claimed_at_block(getattr(row, "fee_error", None))
+        if at is None or int(head) - at < SETTLE_AFTER_BLOCKS:
+            out["waiting"] += 1
+            continue
+        amount_wei = int(round(float(row.fee_charge_vsp) * 1e18))
+        try:
+            known = known_fee_hashes(db, row.user_address)
+            if find_since is not None:
+                prior = find_since(row.user_address, getattr(row, "tx_hash", "") or "", amount_wei, at, known)
+            else:
+                wallet = wallet or _wallet()
+                prior = find_collection_since(row.user_address, getattr(row, "tx_hash", "") or "", amount_wei, at, known,
+                                              wallet, head)
+        except Exception as e:
+            logger.error("fee_collector: cannot settle claimed tx_log %d (claimed at block %d): %s — left as it is",
+                         row.id, at, e)
+            out["waiting"] += 1
+            continue
+        if prior:
+            mark_fee_collected(db, row.id, prior, float(row.fee_charge_vsp))
+            db.commit()
+            out["found"] += 1
+            logger.warning("fee collection found on chain for claimed tx_log %d: %s — recorded", row.id, prior)
+        else:
+            release_fee(db, row.id, f"claimed at block {at}: no collection on chain up to {int(head)}")
+            db.commit()
+            out["released"] += 1
+            logger.warning("no collection on chain for claimed tx_log %d since block %d — due again", row.id, at)
+    return out
 
 
 def collect_route(fee_collector: str, allowance_contract: int, allowance_legacy: int, amount_wei: int) -> str:
@@ -152,10 +247,12 @@ def _send_collect(user: str, amount_wei: int, treasury: str, token: str, wallet=
     return sign_and_send(tx)
 
 
-def collect_due_fees(db, *, send=None, find=None, limit: int = BATCH) -> dict:
+def collect_due_fees(db, *, send=None, find=None, find_since=None, head=None, limit: int = BATCH) -> dict:
     """One pass. `send` is injectable for tests: send(user, amount_wei) -> tx hash; so is `find`:
-    find(user, action_tx_hash) -> the hash of an existing collection, or None.
-    Returns counts {waived, collected, failed, retried} (+ "found": collections that were already on chain)."""
+    find(user, action_tx_hash) -> the hash of an existing collection, or None; and `find_since`/`head` for the
+    rows an earlier pass claimed and did not finish (see settle_claimed).
+    Returns counts {waived, collected, failed, retried} (+ "found": collections that were already on chain,
+    "released"/"waiting" for claimed rows)."""
     from config import RELAY_FEE_ENABLED, TREASURY_ADDRESS, VSP_TOKEN_ADDRESS
     out = {"waived": 0, "collected": 0, "failed": 0, "retried": 0}
     try:
@@ -166,6 +263,16 @@ def collect_due_fees(db, *, send=None, find=None, limit: int = BATCH) -> dict:
         db.rollback()
     if not RELAY_FEE_ENABLED:
         return out
+    # patch_fee_claim_before_send: first, the rows an earlier pass claimed and never recorded
+    try:
+        if send is None or find_since is not None:
+            st = settle_claimed(db, find_since=find_since, head=head, limit=limit)
+            for k, v in st.items():
+                if v:
+                    out[k] = out.get(k, 0) + v
+    except Exception as e:
+        logger.warning("fee_collector: settling claimed rows failed: %s", e)
+        db.rollback()
     rows = get_fees_due(db, limit=limit, max_attempts=MAX_ATTEMPTS)
     if not rows:
         return out
@@ -195,6 +302,25 @@ def collect_due_fees(db, *, send=None, find=None, limit: int = BATCH) -> dict:
             out["found"] = out.get("found", 0) + 1
             logger.warning("fee already collected on chain: tx_log %d user=%s tx=%s — marked, not sent again", row.id, row.user_address[:10], prior)
             continue
+        # patch_fee_claim_before_send: the row is claimed, and the claim committed, before anything is sent.
+        # A pass that cannot claim it (another pass has) leaves it alone.
+        try:
+            if head is not None:
+                at_block = int(head)
+            elif send is None:
+                wallet = wallet or _wallet()
+                at_block = int(wallet[0].eth.block_number)
+            else:
+                at_block = 0
+            if not claim_fee(db, row.id, at_block):
+                db.rollback()
+                continue
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.warning("fee_collector: could not claim tx_log %d (%s) — skipped this pass", row.id, e)
+            out["retried"] += 1
+            continue
         try:
             if send is not None:
                 fee_tx = send(row.user_address, amount_wei)
@@ -209,8 +335,17 @@ def collect_due_fees(db, *, send=None, find=None, limit: int = BATCH) -> dict:
                         row.id, row.user_address[:10], float(row.fee_charge_vsp), fee_tx)
         except Exception as e:
             db.rollback()
+            try:
+                from tx_signer import TxOutcomeUnknownError
+            except Exception:
+                TxOutcomeUnknownError = ()
+            if TxOutcomeUnknownError and isinstance(e, TxOutcomeUnknownError):
+                # sent, outcome not seen: the row stays claimed and is settled from the chain by a later pass
+                out["retried"] += 1
+                logger.warning("fee collection sent but not confirmed: tx_log %d (%s) — left claimed", row.id, e)
+                continue
             # a revert (allowance revoked / balance gone) is final after MAX_ATTEMPTS; a
-            # transport or nonce error is retried next pass
+            # transport or nonce error is retried next pass (mark_fee_attempt makes the claimed row due again)
             final = (int(row.fee_attempts) + 1) >= MAX_ATTEMPTS
             try:
                 mark_fee_attempt(db, row.id, f"{type(e).__name__}: {e}", final)

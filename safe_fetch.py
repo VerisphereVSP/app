@@ -71,6 +71,28 @@ def _norm_host(host) -> str:
     return (host or "").lower().rstrip(".") if isinstance(host, str) else ""
 
 
+def _host_forms(host) -> list:
+    """Every spelling a resolver may be asked for this host by: as written, and IDNA-encoded by both the
+    standard library's rules (IDNA 2003) and the `idna` package's (IDNA 2008, what requests and urllib3 use)."""
+    base = _norm_host(host)
+    forms = [base] if base else []
+    if base and not base.isascii():
+        try:
+            forms.append(base.encode("idna").decode("ascii").lower())
+        except Exception:
+            pass
+        try:
+            import idna
+            for kw in ({"uts46": True}, {}):
+                try:
+                    forms.append(idna.encode(base, **kw).decode("ascii").lower())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return list(dict.fromkeys(forms))
+
+
 def _pinned_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     """socket.getaddrinfo for this process. A host pinned by the calling thread (see `_pinned`) answers
     with the addresses that were examined, whatever DNS says now; everything else is unchanged."""
@@ -104,16 +126,22 @@ def _pinned(host: str, addrs):
     table = getattr(_pins, "hosts", None)
     if table is None:
         table = _pins.hosts = {}
-    key = _norm_host(host)
-    before = table.get(key)
-    table[key] = list(addrs)
+    # patch_safe_fetch_pin_idn (report of 2026-12-25): a name with non-ASCII letters is looked up by the HTTP
+    # library in its encoded (xn--) form, not as it was written. The pin was stored under the written form only,
+    # so that lookup missed it and went to DNS a second time. It is stored under every form the name can be
+    # asked for by.
+    before = {}
+    for key in _host_forms(host):
+        before[key] = table.get(key)
+        table[key] = list(addrs)
     try:
         yield
     finally:
-        if before is None:
-            table.pop(key, None)
-        else:
-            table[key] = before
+        for key, was in before.items():
+            if was is None:
+                table.pop(key, None)
+            else:
+                table[key] = was
 
 
 def resolve_checked(url: str):

@@ -439,7 +439,8 @@ def repair_hop(db, post_id: int, limit: int | None = None) -> tuple[list[int], i
         "LEFT JOIN chain_post pp ON pp.post_id = l.from_post_id "
         "WHERE l.to_post_id = :p "
         "  AND COALESCE(lp.support_total, 0) + COALESCE(lp.challenge_total, 0) > 0 "
-        "ORDER BY 3 DESC, l.link_post_id LIMIT :n"),
+        "  AND COALESCE(pp.support_total, 0) + COALESCE(pp.challenge_total, 0) > 0 "  # patch_repair_window: links from
+        "ORDER BY 3 DESC, l.link_post_id LIMIT :n"),                                   # unstaked parents cannot fill it
         {"p": int(post_id), "n": 4 * max(1, int(limit if limit is not None else REPAIR_MAX_EDGES))}).fetchall()
     hop, left_out = repair_selection(rows, REPAIR_MAX_EDGES if limit is None else limit)
     return hop + [int(post_id)], left_out

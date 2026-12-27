@@ -117,6 +117,7 @@ def _fee_env(monkeypatch, rows):
     monkeypatch.setattr(fc, "get_fees_due", lambda db, limit, max_attempts: rows)
     monkeypatch.setattr(fc, "mark_fee_collected", lambda db, i, h, amt: marked.append((i, h, amt)) or True)
     monkeypatch.setattr(fc, "mark_fee_attempt", lambda db, i, err, final: attempts.append((i, final)))
+    monkeypatch.setattr(fc, "claim_fee", lambda db, i, at_block: True)   # patch_fee_claim_before_send: the row is free
     return fc, marked, attempts
 
 

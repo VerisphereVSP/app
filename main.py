@@ -185,6 +185,8 @@ import claim_hide as _claim_hide
 _claim_hide.install(app)  # patch_hide_everywhere: innermost, so every response body is scrubbed of hidden claim text
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(PublicCORSMiddleware)  # outermost: wraps rate-limit 429s too
+import body_limit as _body_limit  # patch_body_limit: no request body larger than API_MAX_BODY_BYTES is read
+_body_limit.install(app)
 
 
 # patch_validation_finite: a request body may carry NaN or Infinity (Python's JSON reader accepts them). When such a
@@ -481,30 +483,51 @@ def get_user_stake_endpoint(post_id: int, user: str = None, db: Session = Depend
 
 
 
+USER_STAKES_MAX_POSTS = 1000  # patch_user_stakes_cap
+
+
+def user_stakes_for(db, user: str, post_ids: list) -> dict:
+    """patch_user_stakes_cap (report of 2026-12-27): one query for the whole list. The handler used to read the
+    database twice for every id it was sent, with no limit on how many that was."""
+    from sqlalchemy import bindparam, text as _text
+    ids = sorted({int(p) for p in post_ids})
+    stakes = {str(p): {"user_support": 0, "user_challenge": 0} for p in ids}
+    if not ids:
+        return stakes
+    rows = db.execute(
+        _text("SELECT post_id, side, amount FROM chain_user_stake "
+              "WHERE user_address = :addr AND post_id IN :ids").bindparams(bindparam("ids", expanding=True)),
+        {"addr": user.lower(), "ids": ids}).fetchall()
+    for pid, side, amount in rows:
+        stakes[str(int(pid))]["user_support" if int(side) == 0 else "user_challenge"] = amount
+    return stakes
+
+
 @app.post("/api/user-stakes")
 def get_user_stakes_batch(body: dict, db: Session = Depends(get_db)):
     """Get user's stake on multiple posts in a single request.
     
-    Body: {"user": "0x...", "post_ids": [1, 2, 3, ...]}
+    Body: {"user": "0x...", "post_ids": [1, 2, 3, ...]}  (at most USER_STAKES_MAX_POSTS ids)
     Returns: {"stakes": {"1": {user_support: ..., user_challenge: ...}, ...}}
     """
-    user = body.get("user")
-    post_ids = body.get("post_ids", [])
+    user = body.get("user") if isinstance(body, dict) else None
+    post_ids = body.get("post_ids", []) if isinstance(body, dict) else []
     stakes = {}
     if not user or not post_ids:
         return {"stakes": stakes}
+    if not isinstance(user, str) or not isinstance(post_ids, list):
+        raise HTTPException(400, "user must be a string and post_ids a list")
+    if len(post_ids) > USER_STAKES_MAX_POSTS:
+        raise HTTPException(413, f"At most {USER_STAKES_MAX_POSTS} post ids in one request")
     try:
-        from chain.chain_db import get_user_stake as db_user
-        for pid in post_ids:
-            try:
-                stakes[str(pid)] = {
-                    "user_support": db_user(db, user, pid, 0),
-                    "user_challenge": db_user(db, user, pid, 1),
-                }
-            except Exception:
-                stakes[str(pid)] = {"user_support": 0, "user_challenge": 0}
+        clean = [int(p) for p in post_ids if isinstance(p, (int, str)) and not isinstance(p, bool) and str(p).lstrip("-").isdigit()]
+    except (TypeError, ValueError):
+        clean = []
+    try:
+        stakes = user_stakes_for(db, user, clean)
     except Exception as e:
         print(f"Batch user-stakes failed: {e}")
+        stakes = {str(p): {"user_support": 0, "user_challenge": 0} for p in clean}
     return {"stakes": stakes}
 
 @app.get("/api/claims/{post_id}/debug")

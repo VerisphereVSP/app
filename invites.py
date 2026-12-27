@@ -311,9 +311,22 @@ def held_slots(db: Session, sponsor: str) -> int:
 def stranded_total_wei(db: Session) -> int:
     """patch_invite_reconcile: VSP that may be in escrow for attempts that never became invitations (a transfer
     was sent; the row is not yet settled either way)."""
-    rows = db.execute(sql_text("SELECT amount_wei FROM invite_code WHERE status IN ('pending', 'unconfirmed') "
-                               "AND escrow_tx IS NOT NULL AND refund_tx IS NULL")).all()
+    rows = db.execute(sql_text("SELECT amount_wei FROM invite_code WHERE (status IN ('pending', 'unconfirmed') "
+                               "AND escrow_tx IS NOT NULL AND refund_tx IS NULL) "
+                               "OR (status = 'failed' AND refund_tx = 'returning')")).all()
     return sum(int(r[0]) for r in rows)
+
+
+def interrupted_returns(db: Session, older_than_s: int | None = None) -> list:
+    """patch_invite_return_interrupted (report of 2026-12-25): attempts the reconciler claimed for return and never
+    recorded a payment for (the process stopped between the claim and the payment). Whether the payment went out
+    is not known from here, so they are NOT paid again automatically: they count as owed (stranded_total_wei),
+    and every sweep reports them until a person settles them."""
+    age = STRANDED_AFTER_S if older_than_s is None else int(older_than_s)
+    rows = db.execute(sql_text("SELECT code_hash, sponsor, amount_wei FROM invite_code WHERE status = 'failed' "
+                               "AND refund_tx = 'returning' AND closed_at < :t"),
+                      {"t": _now() - timedelta(seconds=age)}).all()
+    return [(r[0], r[1], int(r[2])) for r in rows]
 
 
 def open_total_wei(db: Session) -> int:
@@ -412,8 +425,9 @@ def sweep_once() -> dict:
         if n:
             print(f"invites: refunded {n} expired invitation(s)")
         r = reconcile_stranded(db)
-        if r["failed"] or r["returned"] or r["waiting"]:
-            print(f"invites: stranded attempts — closed {r['failed']}, returned {r['returned']}, waiting {r['waiting']}")
+        if r["failed"] or r["returned"] or r["waiting"] or r.get("interrupted"):
+            print(f"invites: stranded attempts — closed {r['failed']}, returned {r['returned']}, waiting {r['waiting']}, "
+                  f"interrupted {r.get('interrupted', 0)}")
         return {"expired": n, **r}
     finally:
         db.close()
@@ -514,6 +528,20 @@ def reconcile_stranded(db: Session, older_than_s: int | None = None) -> dict:
     rows = db.execute(sql_text("SELECT * FROM invite_code WHERE status IN ('pending', 'unconfirmed') "
                                "AND refund_tx IS NULL AND created_at < :t"), {"t": cutoff}).all()
     out = {"failed": 0, "returned": 0, "waiting": 0}
+    try:  # patch_invite_return_interrupted
+        stuck = interrupted_returns(db, age)
+        if stuck:
+            out["interrupted"] = len(stuck)
+            logger.error("invites: %d return(s) were claimed and never recorded as paid — check the escrow wallet's "
+                         "transfers and settle by hand: %s", len(stuck), [(h[:12], s_, a) for h, s_, a in stuck[:10]])
+            try:
+                import notify
+                notify.send_alert("invite_return_interrupted",
+                                  f"{len(stuck)} invitation return(s) need settling by hand", count=len(stuck))
+            except Exception:
+                pass
+    except Exception:
+        logger.warning("invites: could not look for interrupted returns", exc_info=True)
     for r in rows:
         row = _row(r)
         h, tx = row["code_hash"], row.get("escrow_tx")
