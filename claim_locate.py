@@ -82,6 +82,8 @@ MAX_PER_SENTENCE = _env_int("VSP_LOCATE_MAX_PER_SENTENCE", 4)
 CANDIDATE_LIMIT = _env_int("VSP_LOCATE_CANDIDATE_LIMIT", 300)
 MAX_SENTENCES = _env_int("VSP_LOCATE_MAX_SENTENCES", 400)
 MAX_PHRASES = _env_int("VSP_LOCATE_MAX_PHRASES", 60)
+MAX_RAW_PHRASES = _env_int("VSP_LOCATE_MAX_RAW_PHRASES", 400)   # read from a request at all; the extension sends far fewer
+MAX_PHRASE_CHARS = 200
 MAX_SENTENCE_CHARS = _env_int("VSP_LOCATE_MAX_SENTENCE_CHARS", 2000)
 
 _STOPWORDS: Set[str] = set(
@@ -360,6 +362,10 @@ def locate_claims(
     raw_sentences = body.get("sentences") or []
     if not isinstance(raw_phrases, list) or not isinstance(raw_sentences, list):
         raise HTTPException(400, "phrases and sentences must be arrays")
+    # patch_locate_phrase_cap (report of 2026-12-25): the list is cut, and each phrase shortened, BEFORE anything
+    # reads it. The limit on phrases used to apply only to those that survived cleaning, so a long list of
+    # phrases that never qualify was scanned in full, in a request metered by its sentences alone.
+    raw_phrases = [p[:MAX_PHRASE_CHARS] for p in raw_phrases[:MAX_RAW_PHRASES] if isinstance(p, str)]
 
     title = str(body.get("title") or "").strip()[:200]
 

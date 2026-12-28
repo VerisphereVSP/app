@@ -623,7 +623,7 @@ def waive_fees_for_failed(db: Session) -> int:
 def mark_fee_collected(db: Session, tx_log_id: int, fee_tx_hash: str, amount_vsp: float) -> bool:
     r = db.execute(sql_text("""
         UPDATE tx_log SET fee_status = 'collected', fee_tx_hash = :fh, fee_error = NULL
-        WHERE id = :id AND fee_status = 'pending'
+        WHERE id = :id AND fee_status IN ('pending', 'collecting')
     """), {"id": tx_log_id, "fh": fee_tx_hash})
     if r.rowcount:
         db.execute(sql_text("""
@@ -638,6 +638,59 @@ def mark_fee_attempt(db: Session, tx_log_id: int, error: str, final: bool) -> No
         UPDATE tx_log
         SET fee_attempts = fee_attempts + 1,
             fee_error = :err,
-            fee_status = CASE WHEN :final THEN 'failed' ELSE fee_status END
+            fee_status = CASE WHEN :final THEN 'failed'
+                              WHEN fee_status = 'collecting' THEN 'pending'
+                              ELSE fee_status END
         WHERE id = :id
     """), {"id": tx_log_id, "err": (error or "")[:300], "final": final})
+
+
+# ── patch_fee_claim_before_send (report of 2026-12-25) ───────────────────────
+# A fee row is CLAIMED before its collection is sent: 'pending' -> 'collecting', in one conditional update, with
+# the chain height at that moment. Two passes cannot both claim a row, so they cannot both send; and a row left
+# 'collecting' (the process stopped between the send and the record) is settled later from the chain, searched
+# from the height it was claimed at.
+def claim_fee(db: Session, tx_log_id: int, at_block: int) -> bool:
+    r = db.execute(sql_text("""
+        UPDATE tx_log SET fee_status = 'collecting', fee_error = :note
+        WHERE id = :id AND fee_status = 'pending'
+    """), {"id": tx_log_id, "note": f"collecting@{int(at_block)}"})
+    return r.rowcount == 1
+
+
+def claimed_at_block(note) -> int | None:
+    """The height recorded by claim_fee, or None if the note is not one of its."""
+    s = str(note or "")
+    if not s.startswith("collecting@"):
+        return None
+    try:
+        return int(s[len("collecting@"):])
+    except ValueError:
+        return None
+
+
+def get_fees_collecting(db: Session, limit: int = 20):
+    """Rows whose collection was claimed and not yet recorded either way."""
+    return db.execute(sql_text("""
+        SELECT id, tx_hash, user_address, fee_charge_vsp, fee_attempts, fee_error
+        FROM tx_log
+        WHERE fee_status = 'collecting'
+        ORDER BY id ASC
+        LIMIT :lim
+    """), {"lim": limit}).fetchall()
+
+
+def release_fee(db: Session, tx_log_id: int, error: str) -> bool:
+    """Nothing was collected for this claimed row: it is due again (one attempt used)."""
+    r = db.execute(sql_text("""
+        UPDATE tx_log SET fee_status = 'pending', fee_attempts = fee_attempts + 1, fee_error = :err
+        WHERE id = :id AND fee_status = 'collecting'
+    """), {"id": tx_log_id, "err": (error or "")[:300]})
+    return r.rowcount == 1
+
+
+def known_fee_hashes(db: Session, user_address: str) -> set:
+    """Collections already recorded for this user (so one transfer is never credited to two fees)."""
+    rows = db.execute(sql_text("SELECT fee_tx_hash FROM tx_log WHERE user_address = :u AND fee_tx_hash IS NOT NULL"),
+                      {"u": user_address}).fetchall()
+    return {str(r[0]).lower() for r in rows if r[0]}

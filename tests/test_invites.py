@@ -683,3 +683,36 @@ class TestStrandedAttempts:
         self.strand(db_and_client, "unconfirmed", "0xee", amount=3 * 10 ** 18)
         d = c.get("/api/invites/escrow").json()
         assert d["open_vsp"] == "2" and d["unsettled_vsp"] == "3" and d["covered"] is False   # escrow holds 2, owes up to 5
+
+
+# ── patch_invite_return_interrupted (report of 2026-12-25) ──────────────────────────────────────────────────────
+class TestInterruptedReturn(TestStrandedAttempts):
+    """The reconciler claims a stranded row, commits, then pays. A process that stopped between the two left a row
+    no sweep looked at again, and the escrow total read as covered while the sponsor was still owed."""
+
+    def interrupt(self, db_and_client, age_s=3600, amount=3 * 10 ** 18):
+        with db_and_client[0]() as db:
+            t = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+            db.execute(text("INSERT INTO invite_code (code_hash, sponsor, amount_wei, created_at, expires_at, escrow_tx, status, closed_at, refund_tx) "
+                            "VALUES ('stuck', :s, :a, :c, :e, '0xpull', 'failed', :c, 'returning')"),
+                       {"s": sponsor_account().address.lower(), "a": str(amount), "c": t, "e": t + timedelta(days=30)})
+            db.commit()
+
+    def test_it_is_reported_every_sweep_and_never_paid_on_a_guess(self, chain, db_and_client, monkeypatch):
+        self.interrupt(db_and_client)
+        for _ in range(2):
+            out = self.run(db_and_client, monkeypatch, {"0xpull": 1})
+            assert out["interrupted"] == 1 and out["returned"] == 0
+        assert chain.pays == []
+        with db_and_client[0]() as db:
+            assert invites.interrupted_returns(db) == [("stuck", sponsor_account().address.lower(), 3 * 10 ** 18)]
+
+    def test_it_counts_as_owed(self, chain, db_and_client):
+        _, c = db_and_client
+        self.interrupt(db_and_client)
+        d = c.get("/api/invites/escrow").json()
+        assert d["unsettled_vsp"] == "3" and d["covered"] is False
+
+    def test_a_return_in_progress_is_not_reported(self, chain, db_and_client, monkeypatch):
+        self.interrupt(db_and_client, age_s=20)                                # claimed seconds ago: the payment is on its way
+        assert "interrupted" not in self.run(db_and_client, monkeypatch, {})

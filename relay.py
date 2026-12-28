@@ -525,6 +525,11 @@ def _permits_to_send(body, calldata_hex: str) -> list:
         if not relay_permits.has_means(balance, held):
             raise HTTPException(400, "This wallet holds no VSP and has no stake on this post, so there is nothing "
                                      "a permit could be used for.")
+        # patch_permit_target: and only when that action is aimed at the contract that has it
+        from config import STAKE_ENGINE_ADDRESS as _engine_address
+        if not relay_permits.permit_target_ok(relay_permits.selector_of(calldata_hex), body.request.to,
+                                              POST_REGISTRY_ADDRESS, _engine_address):
+            raise HTTPException(400, "A permit can only accompany creating a claim or link, or a staking action.")
         # patch_relay_known_actions: only with an action whose needs are known, and only when the wallet can meet them
         why = relay_permits.permit_refusal(relay_permits.selector_of(calldata_hex), balance, held,
                                            relay_permits.action_pull_wei(calldata_hex, held, relay_guard.POSTING_FEE_WEI))

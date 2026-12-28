@@ -90,6 +90,18 @@ def has_means(balance_wei: int, held_wei: int) -> bool:
 PERMIT_SELECTORS = frozenset({SEL_CREATE_CLAIM, SEL_CREATE_LINK, SEL_STAKE, SEL_SET_STAKE, SEL_WITHDRAW})
 
 
+def permit_target_ok(selector: str, to: str, registry: str, engine: str) -> bool:
+    """patch_permit_target (report of 2026-12-25): is this known action aimed at the contract that has it?
+    A known selector sent to the other contract cannot succeed; its permits used to be paid for before the
+    simulation said so."""
+    sel, to = (selector or "").lower(), (to or "").lower()
+    if sel in (SEL_CREATE_CLAIM, SEL_CREATE_LINK):
+        return bool(registry) and to == registry.lower()
+    if sel in (SEL_STAKE, SEL_SET_STAKE, SEL_WITHDRAW):
+        return bool(engine) and to == engine.lower()
+    return False
+
+
 def permit_refusal(selector: str, balance_wei: int, held_wei: int, pull_wei: int):
     """Why the relay will not pay for a permit with this call, or None when it will. `pull_wei` is what
     the action takes from the wallet (action_pull_wei), `held_wei` the wallet's stake on the post."""

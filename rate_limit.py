@@ -51,31 +51,37 @@ class SlidingWindow:
         # key -> list of timestamps
         self._hits: dict[str, list[float]] = defaultdict(list)
         self._weighted: dict[str, list] = defaultdict(list)  # patch_public_hardening
+        # patch_limiter_lock (report of 2026-12-25): sync handlers call this from a thread pool. Prune, compare and
+        # append were separate steps with nothing held between them, so threads racing for the last unit could
+        # each see room and each take it. One lock makes the three steps one.
+        self._lock = threading.RLock()
 
     def check(self, key: str, max_hits: int, window_seconds: int) -> tuple[bool, int]:
         """Returns (allowed, remaining). Prunes expired entries."""
-        now = time.time()
-        cutoff = now - window_seconds
-        hits = self._hits[key]
-        # Prune old entries
-        hits[:] = [t for t in hits if t > cutoff]
-        if len(hits) >= max_hits:
-            return False, 0
-        hits.append(now)
-        return True, max_hits - len(hits)
+        with self._lock:
+            now = time.time()
+            cutoff = now - window_seconds
+            hits = self._hits[key]
+            # Prune old entries
+            hits[:] = [t for t in hits if t > cutoff]
+            if len(hits) >= max_hits:
+                return False, 0
+            hits.append(now)
+            return True, max_hits - len(hits)
 
     def check_weighted(self, key: str, weight: int, max_units: int, window_seconds: int) -> tuple[bool, int]:
         """Meter UNITS (e.g. sentences), not calls. A single call consumes `weight`
         units. Returns (allowed, remaining_units). patch_public_hardening."""
-        now = time.time()
-        cutoff = now - window_seconds
-        entries = self._weighted[key]
-        entries[:] = [(t, w) for (t, w) in entries if t > cutoff]
-        used = sum(w for _, w in entries)
-        if used + weight > max_units:
-            return False, max(0, max_units - used)
-        entries.append((now, weight))
-        return True, max_units - used - weight
+        with self._lock:
+            now = time.time()
+            cutoff = now - window_seconds
+            entries = self._weighted[key]
+            entries[:] = [(t, w) for (t, w) in entries if t > cutoff]
+            used = sum(w for _, w in entries)
+            if used + weight > max_units:
+                return False, max(0, max_units - used)
+            entries.append((now, weight))
+            return True, max_units - used - weight
 
     def cleanup(self, max_age: int = 3600, prefixes: tuple = ()):
         """Remove keys with no recent hits. Call periodically.
@@ -96,8 +102,9 @@ class SlidingWindow:
             for k in dead:
                 del d[k]
 
-        _sweep(self._hits, lambda v: v[-1])
-        _sweep(self._weighted, lambda v: v[-1][0])
+        with self._lock:  # patch_limiter_lock: not while a check is between its prune and its append
+            _sweep(self._hits, lambda v: v[-1])
+            _sweep(self._weighted, lambda v: v[-1][0])
 
 
 _limiter = SlidingWindow()
