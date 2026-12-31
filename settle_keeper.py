@@ -366,8 +366,11 @@ def _spent_wei(db_session_factory, epoch: int) -> int:
         from sqlalchemy import text as T
         db = db_session_factory()
         try:
+            # patch_keeper_pass_budget_own (report of 2026-12-30): repairs have their own daily allowance
+            # (_repair_spent_wei); counted here as well, a repair took room from the pass and due posts were skipped
             rows = db.execute(T("SELECT COALESCE(SUM(value_num), 0) FROM ops_metrics "
-                                "WHERE metric = 'settle_spend_avax' AND labels->>'epoch' = :e"),
+                                "WHERE metric = 'settle_spend_avax' AND labels->>'epoch' = :e "
+                                "AND COALESCE(labels->>'kind', '') <> 'repair'"),
                               {"e": str(int(epoch))}).fetchall()
         finally:
             db.close()
@@ -384,7 +387,8 @@ def _note_spend(db_session_factory, w3, epoch: int, tx_hash, estimate_wei: int, 
         cost = int(r.gasUsed) * int(r.effectiveGasPrice)
     except Exception:
         pass
-    _spent_mem[epoch] = _spent_mem.get(epoch, 0) + cost
+    if kind != "repair":  # patch_keeper_pass_budget_own
+        _spent_mem[epoch] = _spent_mem.get(epoch, 0) + cost
     try:
         from balance_sampler import record_metric
         db = db_session_factory()

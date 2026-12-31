@@ -543,6 +543,21 @@ def _permit_gas_units(count: int) -> int:
     return relay_permits.permit_gas_units(count, _PERMIT_GAS_LIMIT, RELAY_FEE_PERMIT_GAS)
 
 
+def _refuse_before_permits(body, calldata_hex: str, exempt: bool) -> None:
+    """patch_relay_fee_floor_first: raise 400 for a request the fee rules will refuse whatever a permit grants."""
+    from config import RELAY_FEE_QUOTE_STALE_FACTOR, RELAY_OUTER_GAS_OVERHEAD
+    req = body.request
+    onchain_fee_vsp = _onchain_fee_vsp(bytes.fromhex(calldata_hex))
+    floor_units = _billed_gas(int(req.gas) + RELAY_OUTER_GAS_OVERHEAD, 0) + _collect_gas_billed()
+    floor = _quote_or_503(floor_units, onchain_fee_vsp)
+    ours = _quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp)
+    balance = int(_vsp_reads().functions.balanceOf(Web3.to_checksum_address(req.from_)).call())
+    why = relay_permits.fee_floor_refusal(floor["fee_total_vsp"], onchain_fee_vsp, body.fee_quote_vsp, exempt,
+                                          RELAY_FEE_QUOTE_STALE_FACTOR, ours, balance)
+    if why:
+        raise HTTPException(400, why)
+
+
 def _collect_gas_billed() -> int:
     """patch_relay_permit_means: the collection call the relay will really make — FeeCollector.collect once the
     contract is the collector (its own, larger gas limit), the plain transferFrom before that."""
@@ -784,6 +799,7 @@ def _relay_async_sync(body: RelayRequest, db: Session):
 
 def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
     from tx_log import record_pending
+    permits_paid = 0
     try:
         fwd = _get_forwarder()
         req = body.request
@@ -887,10 +903,17 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
                 # the duplicate marker; client can route accordingly.
                 return {"status": "duplicate_claim", "claim": dup.get("claim")}
 
+        # patch_relay_fee_floor_first (reports of 2026-12-29 and 2026-12-30): the fee checks ran after the
+        # permits, so a request whose displayed fee could never be accepted (0, say) was refused only once the
+        # relay had paid for two permit transactions — and that refusal fed no throttle. The least this request
+        # can cost is known before any permit: the chain bills at least half the gas limit, which is fixed by
+        # the signed request. A displayed total below that least fee, or a balance below it, is refused here.
+        if body.permit is not None or body.fee_permit is not None:
+            _refuse_before_permits(body, calldata_hex, _is_exempt)
+
         # Permits (gasless pre-grant of allowances)
         # patch_relay_permit_means: only a permit that raises an allowance is sent, and only for a wallet that
         # could go on to succeed; `permits_paid` counts what the relay paid for in this request.
-        permits_paid = 0
         for _name, _permit in _permits_to_send(body, calldata_hex):
             if _name == "permit":
                 _execute_permit(_permit)
@@ -937,9 +960,7 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
                             logger.info("Pre-flight: SettleFirst(%d) — keeper one-hop repair started", pid)
                     except Exception as rep_err:
                         logger.warning("Pre-flight: SettleFirst repair not started: %s", rep_err)
-                if permits_paid:
-                    record_revert(req.from_)  # patch_relay_permit_means: the relay paid for a permit and got nothing
-                raise HTTPException(400, reason)
+                raise HTTPException(400, reason)  # with a permit paid, counted by the handler at the foot
 
         # patch_relay_gas_fee: the relay's own gas-indexed quote, recomputed here with the
         # real gas of Forwarder.execute; the user is never charged more than the client
@@ -960,8 +981,6 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
         except ExecuteWouldRevert as e:
             reason = _decode_revert_reason(e.cause)
             logger.info("execute would revert (from=%s to=%s): %s", req.from_, req.to, reason)
-            if permits_paid:
-                record_revert(req.from_)  # patch_relay_permit_means
             raise HTTPException(400, f"This request would fail on chain and was not sent: {reason}")
         # patch_relay_gas_fee_4: the outer limit is the signed request gas + a fixed overhead (the Forwarder must be
         # able to forward the full signed gas); the chain bills max(used, limit / 2) — quote exactly that.
@@ -1090,7 +1109,12 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
             "status":       tx_status,
             "fee_vsp":      fee_total_vsp,   # patch_relay_gas_fee: what the user pays (collected after confirmation)
         }
-    except HTTPException:
+    except HTTPException as refusal:
+        # patch_relay_fee_floor_first: EVERY refusal of the request that comes after the relay paid for a permit
+        # feeds the revert throttle. Two of them did (the simulation and the gas estimate); the fee, balance and
+        # allowance refusals between the permits and the send did not.
+        if relay_permits.refusal_counts(permits_paid, refusal.status_code):
+            record_revert(body.request.from_)
         raise
     except Exception as e:
         logger.exception("Async relay failed")
