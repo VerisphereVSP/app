@@ -777,14 +777,14 @@ def reindex_post(post_id: int, request: Request, user: str = None):
         ok_pu, _ = _pub_rl._limiter.check(f"reindex:{post_id}:{user.lower()}", 1, 10)
         if not (ok_ip and ok_pu):
             raise HTTPException(429, "reindex rate limit")
-        try:
-            from chain.registry_reader import get_claim_text
-            if post_id <= 0 or get_claim_text(post_id) is None:
-                raise HTTPException(404, "unknown post")
-        except HTTPException:
-            raise
-        except Exception:
-            pass  # registry read unavailable: fall through, the indexer validates too
+        # patch_reindex_issued_only (report of 2026-12-30): this asked "does the post have claim text", and the
+        # registry answers a read of an id it has not issued with zeros — which read as the first claim. So an id
+        # one past the newest passed, and a false row was stored for a post nobody had created yet. The question
+        # is now the one that was meant: has the registry issued this id. (A link is a post too.)
+        from chain.registry_reader import post_exists
+        if post_exists(post_id) is False:
+            raise HTTPException(404, "unknown post")
+        # None = the registry could not be read: fall through, the indexer refuses an unissued post itself
     # patch_session_leak_main_reindex: db.close() was after the work, so
     # any exception in index_post/execute/commit would skip the close
     # and leak the session until the postgres idle-tx timeout (5min)

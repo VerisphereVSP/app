@@ -247,12 +247,15 @@ class TestRelayWiring:
             < f.index("_constrain_permit(body.permit, req.from_)") < f.index("_permits_to_send(body, calldata_hex)")
 
     def test_a_paid_permit_followed_by_a_failed_simulation_feeds_the_throttle(self):
+        # since 2026-12-31 one handler at the foot of the flow counts EVERY refusal that follows a paid permit
+        # (tests/test_reports_2026_12_29_30.py); the simulation and the estimate raise into it
         f = self.flow
         sim = f.index("w3.eth.call(preflight_call(")
-        tail = f[sim:f.index("raise HTTPException(400, reason)", sim)]
-        assert "if permits_paid:" in tail and "record_revert(req.from_)" in tail
-        would = f.index("except ExecuteWouldRevert as e:")
-        assert "record_revert(req.from_)" in f[would:f.index("This request would fail on chain", would)]
+        foot = f.index("except HTTPException as refusal:")
+        assert sim < f.index("raise HTTPException(400, reason)", sim) < foot
+        assert f.index("except ExecuteWouldRevert as e:") < f.index("This request would fail on chain") < foot
+        assert "relay_permits.refusal_counts(permits_paid, refusal.status_code)" in f[foot:]
+        assert "record_revert(body.request.from_)" in f[foot:]
 
     def test_fee_check_counts_what_the_action_takes(self):
         f = self.flow

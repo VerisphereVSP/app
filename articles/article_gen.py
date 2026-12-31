@@ -166,17 +166,99 @@ def generate_article(topic: str) -> Dict[str, Any]:
 
     # Validate and clean sections
     clean_sections = []
-    for sec in sections:
+    for sec in sections if isinstance(sections, list) else []:
+        if not isinstance(sec, dict):
+            continue
         heading = sec.get("heading", "")
         sentences = sec.get("sentences", [])
-        clean_sents = [str(s).strip() for s in sentences if str(s).strip()]
+        clean_sents = [str(s).strip() for s in (sentences if isinstance(sentences, list) else []) if str(s).strip()]
         if clean_sents:
             clean_sections.append({"heading": heading, "sentences": clean_sents})
+
+    # patch_article_output_checked (report of 2026-12-29): what the model returns is stored as article sentences
+    # and shown to everybody, and it can be steered by the page a link topic points at. It was stored as it came:
+    # any number of sentences of any length, checked by the keyword filter only. It is now cut to the size the
+    # prompt asks for and passed through the same check a posted claim gets; what fails is left out, and when
+    # the check cannot be made nothing is stored.
+    title, clean_sections = bound_article(title, clean_sections)
+    title, clean_sections = moderate_article(title, clean_sections)
 
     if not clean_sections:
         raise ValueError("Article generation produced no sections")
 
     return {"title": title, "sections": clean_sections}
+
+
+MAX_ARTICLE_SECTIONS = 10
+MAX_SECTION_SENTENCES = 8
+MAX_ARTICLE_SENTENCES = 40      # the prompt asks for 18-30
+MAX_SENTENCE_CHARS = 500        # the length of a claim
+MAX_HEADING_CHARS = 120
+MODERATION_BATCH_CHARS = 3000   # below moderation.MODERATION_MAX_CHARS
+
+
+class ArticleNotChecked(ValueError):
+    """The content check could not be made, so the article is not stored."""
+
+
+def bound_article(title, sections):
+    """patch_article_output_checked: the article cut to its limits. Over-long sentences are dropped, not cut."""
+    out, total = [], 0
+    for sec in sections[:MAX_ARTICLE_SECTIONS]:
+        room = min(MAX_SECTION_SENTENCES, MAX_ARTICLE_SENTENCES - total)
+        if room <= 0:
+            break
+        sents = [s for s in sec["sentences"] if len(s) <= MAX_SENTENCE_CHARS][:room]
+        if sents:
+            out.append({"heading": str(sec.get("heading") or "")[:MAX_HEADING_CHARS], "sentences": sents})
+            total += len(sents)
+    return str(title or "")[:MAX_HEADING_CHARS], out
+
+
+def _batches(texts, size):
+    batch, used = [], 0
+    for t in texts:
+        if batch and used + len(t) + 1 > size:
+            yield batch
+            batch, used = [], 0
+        batch.append(t)
+        used += len(t) + 1
+    if batch:
+        yield batch
+
+
+def moderate_article(title, sections, check=None):
+    """patch_article_output_checked: (title, sections) with every piece the content check refuses left out.
+    Pieces are checked a batch at a time; a batch that is refused is checked piece by piece, so one bad sentence
+    costs that sentence and not the article. Raises ArticleNotChecked when the check is unavailable."""
+    if check is None:
+        from moderation import check_content as check
+
+    def verdict(text):
+        r = check(text)
+        if not r.allowed and getattr(r, "unavailable", False):
+            raise ArticleNotChecked("content check unavailable")
+        return r.allowed
+
+    pieces = [title] + [sec["heading"] for sec in sections] + [s for sec in sections for s in sec["sentences"]]
+    pieces = [p for p in dict.fromkeys(pieces) if p]
+    refused = set()
+    for batch in _batches(pieces, MODERATION_BATCH_CHARS):
+        if verdict("\n".join(batch)):
+            continue
+        for piece in batch:
+            if not verdict(piece):
+                refused.add(piece)
+    if title in refused:
+        raise ArticleNotChecked("the generated title was refused by the content check")
+    out = []
+    for sec in sections:
+        sents = [s for s in sec["sentences"] if s not in refused]
+        if sents:
+            out.append({"heading": "" if sec["heading"] in refused else sec["heading"], "sentences": sents})
+    if refused:
+        logger.warning("article generation: %d piece(s) left out by the content check", len(refused))
+    return title, out
 
 
 def cleanup_sentence(text: str, topic: str = "") -> str:

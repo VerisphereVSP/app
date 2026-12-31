@@ -76,7 +76,7 @@ def _moderate_text(text: str, post_id: int | None = None, db: Session | None = N
 def all_claims(limit: int = 100, offset: int = 0, db: Session = Depends(get_db)):
     """Deprecated: delegates to /fast/all (indexed DB, no RPC calls).
     Kept for backward compatibility with any external callers."""
-    return claims_fast(limit=limit, db=db)
+    return claims_fast(limit=limit, db=db)  # bounded there (patch_list_limits)
 
 
 
@@ -186,6 +186,8 @@ def search_claims(q: str = "", limit: int = 50, include_links: bool = False, db:
     """Search all on-chain claims by text. Returns claims with metrics from indexed DB."""
     from chain.chain_db import get_all_posts, get_edges
 
+    from list_limits import bounded
+    limit = bounded(limit)  # patch_list_limits
     posts = get_all_posts(db, limit=500, include_links=include_links)
 
     # Filter by search query
@@ -240,7 +242,9 @@ def claims_fast(limit: int = 500, include_links: bool = True, db: Session = Depe
     """Fast claims explorer using indexed DB data (no RPC calls).
     Returns both claims (content_type=0) and links (content_type=1)."""
     from chain.chain_db import get_all_posts, get_edges
-    
+    from list_limits import bounded
+    limit = bounded(limit)  # patch_list_limits
+
     posts = get_all_posts(db, limit=limit, include_links=include_links)
     
     # Build a lookup of link metadata: link_post_id -> {from_post_id, to_post_id, is_challenge, from_text, to_text}

@@ -254,7 +254,7 @@ def test_the_repair_query_leaves_out_links_from_unstaked_parents():
 class TestIndexerSavepoints:
     def test_every_best_effort_write_is_inside_a_savepoint(self):
         src = (ROOT / "chain_indexer.py").read_text(encoding="utf-8")
-        assert src.count("with db.begin_nested():") == 8
+        assert src.count("with db.begin_nested():") == 9      # 8, and one added on 2026-12-31 (a link has no claim text)
         for fn, marks in (("def _index_user_stake_canonical(", 1), ("def _embed_claim_text(", 2), ("def index_global_stats_canonical(", 3)):
             body = src[src.index(fn):]
             body = body[:body.index("\ndef ", 10)]

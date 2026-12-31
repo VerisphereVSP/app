@@ -159,3 +159,30 @@ def with_permit_cost(total_vsp: float, charge_vsp: float, full_total_vsp: float,
         extra = min(extra, room)
     extra = round(extra, 6)
     return total_vsp + extra, charge_vsp + extra
+
+
+def fee_floor_refusal(floor_total_vsp: float, onchain_fee_vsp: float, displayed_vsp, exempt: bool,
+                      stale_factor: float, quote_is_ours: bool, balance_wei: int):
+    """patch_relay_fee_floor_first: why a request is refused BEFORE the relay pays for a permit, or None.
+
+    `floor_total_vsp` is the fee for the least gas this request can be billed (half its gas limit plus the
+    collection). The real fee is that or more, so a displayed total the charge rule refuses at the floor is one
+    it refuses at the real figure too — and no permit changes that. The same holds for a wallet that holds less
+    VSP than the floor fee: a permit grants an allowance, not a balance."""
+    from fee_calculator import FeeQuoteRejected, relay_charge
+    try:
+        total, charge = relay_charge(floor_total_vsp, onchain_fee_vsp, displayed_vsp, exempt, stale_factor,
+                                     quote_is_ours=quote_is_ours)
+    except FeeQuoteRejected as e:
+        return str(e)
+    need_wei = int(round(charge * 1e18)) + int(round(float(onchain_fee_vsp) * 1e18))
+    if int(balance_wei) < need_wei:
+        return (f"Insufficient VSP for relay fee: need at least {need_wei / 1e18:.4f} VSP, "
+                f"have {int(balance_wei) / 1e18:.4f}")
+    return None
+
+
+def refusal_counts(permits_paid: int, status_code: int) -> bool:
+    """patch_relay_fee_floor_first: does a refused request feed the revert throttle? Yes when the relay paid for
+    a permit and the refusal is the request's own (4xx) — not when the relay itself could not answer (5xx)."""
+    return int(permits_paid) > 0 and 400 <= int(status_code) < 500

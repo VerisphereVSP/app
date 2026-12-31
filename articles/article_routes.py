@@ -578,8 +578,26 @@ def insert_sentence_endpoint(req: InsertRequest, db: Session = Depends(get_db)):
     if post_id is None:
         raise HTTPException(409, "Only a claim that exists on chain can be added to an article. Create the claim first.")
 
+    # patch_article_insert_canonical (report of 2026-12-30): the registry matches a claim whatever its spacing,
+    # and this route stored the caller's spelling. So the text of a hidden claim, sent with two spaces between
+    # its words, was written into the article in a form the hiding did not recognise; and the same claim could be
+    # added again and again in other spellings, each copy unlinked. The sentence stored is now the claim's own
+    # text as the registry holds it, a hidden claim is not added, and a claim is in an article at most once.
+    from claim_hide import hidden_ids, is_hidden_text
+    from chain.registry_reader import get_claim_text
+    canonical = get_claim_text(post_id)
+    if canonical is None:
+        raise HTTPException(503, "The claim could not be read from the chain. Try again shortly.")
+    if post_id in hidden_ids(db) or is_hidden_text(db, canonical) or is_hidden_text(db, text):
+        raise HTTPException(409, "Only a claim that exists on chain can be added to an article. Create the claim first.")
+    text = canonical
+
     already = db.execute(sql_text(
-        "SELECT sentence_id FROM article_sentence WHERE section_id = :sec AND post_id = :p LIMIT 1"
+        "SELECT s.sentence_id FROM article_sentence s "
+        "JOIN article_section sec ON sec.section_id = s.section_id "
+        "WHERE s.post_id = :p AND sec.article_id = "
+        "      (SELECT article_id FROM article_section WHERE section_id = :sec) "
+        "ORDER BY (s.section_id = :sec) DESC, s.sentence_id LIMIT 1"
     ), {"sec": req.section_id, "p": post_id}).fetchone()
     if already:
         return {"inserted": [{"sentence_id": already[0], "text": text, "post_id": post_id}]}
@@ -714,6 +732,8 @@ def get_user_stakes(post_id: int, user: str = None, db: Session = Depends(get_db
 @router.get("/topics/popular")
 def popular_topics(limit: int = 8, db: Session = Depends(get_db)):
     """Return the most-viewed topics for the landing page."""
+    from list_limits import bounded
+    limit = bounded(limit, 50)  # patch_list_limits
     from sqlalchemy import text as sql_text
     rows = db.execute(sql_text(
         "SELECT topic_key, title, view_count FROM topic_article "

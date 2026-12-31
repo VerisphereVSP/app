@@ -613,6 +613,20 @@ def index_post_canonical(
     sc = w3.eth.contract(address=Web3.to_checksum_address(SCORE_ENGINE_ADDRESS), abi=sc_abi)
     reg = w3.eth.contract(address=Web3.to_checksum_address(POST_REGISTRY_ADDRESS), abi=reg_abi)
 
+    # ── Post metadata ─────
+    # patch_reindex_issued_only (report of 2026-12-30): read FIRST, and nothing is written for a post the
+    # registry has not issued. The registry answers a read of such an id with zeros, which used to be stored as
+    # "a claim" carrying the first claim's text; the public reindex route reached this with any id, and the row
+    # was never corrected once the real post arrived. A read that fails raises as well (the caller rolls back and
+    # the post is indexed on a later pass) instead of storing a guess.
+    from chain.registry_reader import is_issued
+    post_data = reg.functions.getPost(post_id).call()
+    if not is_issued(post_data):
+        raise NoSuchPost(f"post {post_id} has not been issued by the registry")
+    creator = post_data[0]
+    content_type = post_data[2]
+    created_epoch = post_data[1]
+
     # ── Stake totals ─────
     support_wei, challenge_wei = se.functions.getPostTotals(post_id).call()
     support = support_wei / 1e18
@@ -627,17 +641,6 @@ def index_post_canonical(
     effective_vs = read_effective_vs_pct(sc, post_id)
     base_vs = effective_vs  # patch_game_b: base VS is internal (v17 §4.1); a post has ONE score. Column kept for compatibility.
 
-    # ── Post metadata ─────
-    try:
-        post_data = reg.functions.getPost(post_id).call()
-        creator = post_data[0]
-        content_type = post_data[2]
-        created_epoch = post_data[1]
-    except Exception:
-        creator = None
-        content_type = 0
-        created_epoch = None
-
     is_active = total >= 1.0
 
     # Was this post already in chain_post before this call?
@@ -651,6 +654,8 @@ def index_post_canonical(
                                 base_vs, effective_vs, is_active, created_epoch, indexed_at)
         VALUES (:pid, :ct, :cr, :s, :c, :bvs, :evs, :active, :epoch, now())
         ON CONFLICT (post_id) DO UPDATE SET
+            -- patch_reindex_issued_only: what the registry says replaces what an earlier row said
+            content_type = :ct, creator = :cr, created_epoch = :epoch,
             support_total = :s, challenge_total = :c,
             base_vs = :bvs, effective_vs = :evs,
             is_active = :active, indexed_at = now()
@@ -687,6 +692,11 @@ def index_post_canonical(
         except Exception as e:
             logger.debug("Could not index claim text for post %d: %s", post_id, e)
             claim_text = None
+
+    if content_type != 0:
+        # patch_reindex_issued_only: a link has no claim text; a row left by an earlier false index goes
+        with db.begin_nested():
+            db.execute(sql_text("DELETE FROM chain_claim_text WHERE post_id = :pid"), {"pid": post_id})
 
     if claim_text:
         _embed_claim_text(db, post_id, claim_text)
@@ -775,6 +785,26 @@ def index_global_stats_canonical(db: Session):
 
 
 # ── Derived-state enqueue ──────────────────────────────────────────
+
+class NoSuchPost(Exception):
+    """patch_reindex_issued_only: the registry has not issued this post id."""
+
+
+UNISSUED_TABLES = ("chain_user_stake", "chain_claim_text", "chain_post")
+
+
+def purge_unissued(db: Session, next_post_id: int) -> int:
+    """patch_reindex_issued_only: remove index rows for post ids the registry has not issued yet (written through
+    the public reindex route before it checked). Returns how many rows went. Caller commits."""
+    gone = 0
+    for table in UNISSUED_TABLES:
+        gone += int(db.execute(sql_text(f"DELETE FROM {table} WHERE post_id >= :n"),
+                               {"n": int(next_post_id)}).rowcount or 0)
+    gone += int(db.execute(sql_text(
+        "DELETE FROM derived_state_queue WHERE post_id >= :n AND status IN ('pending', 'in_progress')"),
+        {"n": int(next_post_id)}).rowcount or 0)
+    return gone
+
 
 def enqueue_derived_state(db: Session, post_id: int, is_new: bool):
     """Write a derived_state_queue row for this post. Caller commits.
@@ -1075,6 +1105,15 @@ def full_sync(db: Session):
         return
 
     last_post = next_post_id - 1
+    try:  # patch_reindex_issued_only
+        gone = purge_unissued(db, next_post_id)
+        db.commit()
+        if gone:
+            logger.warning("Full sync: removed %d index row(s) for post ids the registry has not issued (>= %d)",
+                           gone, next_post_id)
+    except Exception as e:
+        logger.warning("Full sync: could not remove rows for unissued post ids: %s", e)
+        db.rollback()
     logger.info("Full sync: indexing posts 1..%d (canonical only)", last_post)
 
     # Index posts

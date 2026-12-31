@@ -272,10 +272,20 @@ class TestArticleWriteGate:
         r = c.post("/api/article/sentence/insert", json={"section_id": 3, "text": "Buy my coin at example.com"})
         assert r.status_code == 409 and st.inserted == [] and st.linked == []
 
+    @staticmethod
+    def _chain_text(monkeypatch, text):
+        """since 2026-12-31 the route stores the claim's text as the registry holds it, and asks whether it is hidden"""
+        import claim_hide
+        from chain import registry_reader
+        monkeypatch.setattr(registry_reader, "get_claim_text", lambda pid: text)
+        monkeypatch.setattr(claim_hide, "hidden_ids", lambda db, **k: frozenset())
+        monkeypatch.setattr(claim_hide, "hidden_texts", lambda db=None, **k: ())
+
     def test_an_onchain_claim_goes_in_as_one_linked_sentence(self, article_client, monkeypatch):
         st, c = article_client
         monkeypatch.setattr(ar, "_onchain_post_for_text", lambda t: 142)
         text = "Coffee lowers stroke risk. It also tastes good."         # two sentences, one claim: not split
+        self._chain_text(monkeypatch, text)
         r = c.post("/api/article/sentence/insert", json={"section_id": 3, "after_sentence_id": 9, "text": "  " + text + " "})
         assert r.status_code == 200 and r.json() == {"inserted": [{"sentence_id": 77, "text": text, "post_id": 142}]}
         assert st.inserted == [(3, 9, text)] and st.linked == [(77, 142)]
@@ -283,7 +293,8 @@ class TestArticleWriteGate:
     def test_a_claim_is_added_to_a_section_once(self, article_client, monkeypatch):
         st, c = article_client
         monkeypatch.setattr(ar, "_onchain_post_for_text", lambda t: 142)
-        st.db = _DB(lambda sql: (55,) if "FROM article_sentence WHERE section_id" in sql else None)
+        self._chain_text(monkeypatch, "Coffee lowers stroke risk.")
+        st.db = _DB(lambda sql: (55,) if "FROM article_sentence s" in sql and "s.post_id = :p" in sql else None)
         r = c.post("/api/article/sentence/insert", json={"section_id": 3, "text": "Coffee lowers stroke risk."})
         assert r.json()["inserted"][0]["sentence_id"] == 55 and st.inserted == []
 
