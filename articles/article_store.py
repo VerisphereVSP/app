@@ -156,25 +156,31 @@ def insert_sentence(db: Session, section_id: int,
                     after_sentence_id: Optional[int], text: str) -> int:
     """Insert a new sentence into a section. Returns sentence_id."""
     if after_sentence_id:
-        # Get the sort_order of the sentence we're inserting after
-        row = db.execute(sql_text(
-            "SELECT sort_order FROM article_sentence WHERE sentence_id = :id"
-        ), {"id": after_sentence_id}).fetchone()
-        if not row:
-            raise ValueError(f"Sentence {after_sentence_id} not found")
-        after_order = row[0]
+        # patch_insert_same_section (report of 2027-01-01): the sentence to insert after was looked up by id
+        # alone, and the gap was then looked for in `section_id`. With an id from ANOTHER section, rebalancing
+        # this section never changed that sentence's position, so the function called itself until Python's
+        # recursion limit: about a thousand rebalances of the section for one request. The sentence must now
+        # be in the section, and the section is rebalanced at most once.
+        def _gap():
+            row = db.execute(sql_text(
+                "SELECT sort_order FROM article_sentence WHERE sentence_id = :id AND section_id = :s"
+            ), {"id": after_sentence_id, "s": section_id}).fetchone()
+            if not row:
+                raise ValueError(f"Sentence {after_sentence_id} not found in section {section_id}")
+            after = row[0]
+            nxt = db.execute(sql_text(
+                "SELECT MIN(sort_order) FROM article_sentence "
+                "WHERE section_id = :s AND sort_order > :o"
+            ), {"s": section_id, "o": after}).fetchone()
+            nxt_order = nxt[0] if nxt and nxt[0] is not None else after + 100
+            return after, (after + nxt_order) // 2
 
-        # Get the next sentence's sort_order
-        nxt = db.execute(sql_text(
-            "SELECT MIN(sort_order) FROM article_sentence "
-            "WHERE section_id = :s AND sort_order > :o"
-        ), {"s": section_id, "o": after_order}).fetchone()
-        next_order = nxt[0] if nxt and nxt[0] is not None else after_order + 100
-        new_order = (after_order + next_order) // 2
+        after_order, new_order = _gap()
         if new_order == after_order:
-            # Rebalance
             _rebalance_sort_orders(db, section_id)
-            return insert_sentence(db, section_id, after_sentence_id, text)
+            after_order, new_order = _gap()
+            if new_order == after_order:
+                raise ValueError(f"No room after sentence {after_sentence_id}")
     else:
         # Insert at the beginning
         first = db.execute(sql_text(

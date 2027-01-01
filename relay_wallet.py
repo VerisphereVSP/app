@@ -57,4 +57,20 @@ sign_and_send = make_sign_and_send(
     label="relay_wallet.sign_and_send",
 )
 
-__all__ = ["w3", "account", "sign_and_send", "TxRevertedError"]
+# patch_fee_send_confirmed (report of 2026-12-31): the same signer for a caller that must KNOW its transaction
+# landed before it records anything. With the signer above, a receipt that did not arrive in time returns the hash
+# as if the send had succeeded; the fee collector recorded such a fee as collected, and when the transaction was
+# later dropped the fee was never collected and never retried. This one raises instead (TxTimeoutError, or
+# TxOutcomeUnknownError for an RPC failure at or after the broadcast). It shares the address lock, so the two
+# never use the same nonce.
+sign_and_send_confirmed = make_sign_and_send(
+    account=account,
+    w3=w3,
+    receipt_timeout=60,
+    gas_estimate_fallback=250_000,
+    logger=logger,
+    label="relay_wallet.sign_and_send_confirmed",
+    on_timeout="raise",
+)
+
+__all__ = ["w3", "account", "sign_and_send", "sign_and_send_confirmed", "TxRevertedError"]

@@ -752,6 +752,9 @@ def token_balance(address: str):
 
 
 
+REINDEX_PER_POST_PER_MIN = int(os.getenv("REINDEX_PER_POST_PER_MIN", "6"))
+
+
 @app.post("/api/reindex/{post_id}")
 def reindex_post(post_id: int, request: Request, user: str = None):
     """Trigger immediate reindex of a post, user stakes, and invalidate article cache.
@@ -775,7 +778,11 @@ def reindex_post(post_id: int, request: Request, user: str = None):
         ip = _rl_client_ip(request) if callable(_rl_client_ip) else (request.client.host if request.client else "unknown")
         ok_ip, _ = _pub_rl._limiter.check(f"reindex-ip:{ip}", 30, 300)
         ok_pu, _ = _pub_rl._limiter.check(f"reindex:{post_id}:{user.lower()}", 1, 10)
-        if not (ok_ip and ok_pu):
+        # patch_article_cold_read (report of 2027-01-01): `user` is any address the caller cares to write, so the
+        # per-(post, user) limit above limits nothing by itself: each request with a fresh address passed, and
+        # each one clears the cached articles of that post. A post now has a limit of its own, whoever asks.
+        ok_post, _ = _pub_rl._limiter.check(f"reindex-post:{post_id}", REINDEX_PER_POST_PER_MIN, 60) if ok_ip and ok_pu else (True, 0)
+        if not (ok_ip and ok_pu and ok_post):
             raise HTTPException(429, "reindex rate limit")
         # patch_reindex_issued_only (report of 2026-12-30): this asked "does the post have claim text", and the
         # registry answers a read of an id it has not issued with zeros — which read as the first claim. So an id

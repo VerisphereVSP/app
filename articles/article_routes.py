@@ -60,8 +60,41 @@ class RegisterRequest(BaseModel):
 
 # ── Helpers ─────────────────────────────────────────────
 
-def _enrich_sentences(article: dict, db=None) -> dict:
-    """Add VS, stake totals from indexed DB. Falls back to zeros if no DB."""
+class BuildGate:
+    """patch_article_cold_read: lets one cache build per topic run at a time, and not more often than every
+    `min_interval_s`. A cold cache used to start a build thread on EVERY read, each one embedding the article."""
+
+    def __init__(self, min_interval_s: float = 20.0, max_topics: int = 4096):
+        import threading
+        self.min_interval_s, self.max_topics = float(min_interval_s), int(max_topics)
+        self._lock = threading.Lock()
+        self._running: set = set()
+        self._started: dict = {}
+
+    def try_start(self, key: str, now: float = None) -> bool:
+        import time as _time
+        now = _time.monotonic() if now is None else float(now)
+        with self._lock:
+            if key in self._running or now - self._started.get(key, float("-inf")) < self.min_interval_s:
+                return False
+            if len(self._started) >= self.max_topics:
+                self._started.clear()
+            self._running.add(key)
+            self._started[key] = now
+            return True
+
+    def done(self, key: str) -> None:
+        with self._lock:
+            self._running.discard(key)
+
+
+import os as _os
+_cache_builds = BuildGate(float(_os.getenv("ARTICLE_CACHE_REBUILD_MIN_S", "20")))
+
+
+def _enrich_sentences(article: dict, db=None, dedup: bool = True) -> dict:
+    """Add VS, stake totals from indexed DB. Falls back to zeros if no DB.
+    dedup=False leaves out the near-duplicate pass, the only step here that calls the embedding provider."""
     if db is None:
         try:
             from db import get_session_factory
@@ -104,11 +137,12 @@ def _enrich_sentences(article: dict, db=None) -> dict:
                 sent["moderated"] = True
 
     # Semantic dedup: remove off-chain near-duplicates
-    try:
-        _semantic_dedup(article)
-    except Exception as e:
-        import logging
-        logging.getLogger(__name__).warning("Semantic dedup failed: %s", e)
+    if dedup:
+        try:
+            _semantic_dedup(article)
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).warning("Semantic dedup failed: %s", e)
 
     return article
 
@@ -407,9 +441,10 @@ def _invalidate_and_rebuild(db: Session, sentence_id: int):
 def get_article_version(topic: str, db: Session = Depends(get_db)):
     """Return the current article version hash.
     Frontend polls this every 30s to detect updates."""
-    row = db.execute(sql_text(
-        "SELECT response_hash FROM topic_article WHERE LOWER(topic_key) = LOWER(:t)"
-    ), {"t": topic}).fetchone()
+    from articles.article_store import _norm
+    row = db.execute(sql_text(  # patch_article_cold_read: the key as it is stored
+        "SELECT response_hash FROM topic_article WHERE topic_key = :t"
+    ), {"t": _norm(topic)}).fetchone()
     if not row:
         return {"hash": None}
     return {"hash": row[0]}
@@ -422,11 +457,16 @@ def get_article(topic: str, request: Request, db: Session = Depends(get_db)):
     from articles.article_store import ensure_tables
     ensure_tables(db)
 
+    # patch_article_cold_read (reports of 2027-01-01): the cache was looked up by the topic as typed, and the
+    # article by its normalized key. A topic written with an extra space or another Unicode form therefore missed
+    # the cache, found the article, and took the cold path below on every read. Both lookups use the stored key.
+    from articles.article_store import _norm
+    key = _norm(topic)
+
     # Try cached response first (one SELECT, zero processing)
     row = db.execute(sql_text(
-        "SELECT article_id, cached_response FROM topic_article "
-        "WHERE LOWER(topic_key) = LOWER(:t)"
-    ), {"t": topic}).fetchone()
+        "SELECT article_id, cached_response FROM topic_article WHERE topic_key = :t"
+    ), {"t": key}).fetchone()
 
     if row and row[1]:
         # Cache hit — serve as-is
@@ -437,7 +477,12 @@ def get_article(topic: str, request: Request, db: Session = Depends(get_db)):
     from articles.article_store import get_article as load_article
     article = load_article(db, topic)
     if article:
-        # Build cache in background; serve enriched version this one time
+        # Build the cache in the background; serve the stored article this one time.
+        # patch_article_cold_read: the cold path cost two runs of the embedding provider per read (the build
+        # thread, and the near-duplicate pass on this response), outside every AI budget, and anybody could keep
+        # a cache cold: by the spelling above, or by a public reindex, which clears it. Now one build per topic
+        # runs at a time and not more often than every ARTICLE_CACHE_REBUILD_MIN_S, and this response is served
+        # without the near-duplicate pass, so a read calls no provider at all.
         import threading
         def _bg_cache(topic_key):
             try:
@@ -446,10 +491,13 @@ def get_article(topic: str, request: Request, db: Session = Depends(get_db)):
                 build_and_cache_response(get_session_factory(), topic_key)
             except Exception as e:
                 logger.debug("Background cache build failed: %s", e)
-        threading.Thread(target=_bg_cache, args=(topic,), daemon=True).start()
+            finally:
+                _cache_builds.done(topic_key)
+        if _cache_builds.try_start(key):
+            threading.Thread(target=_bg_cache, args=(key,), daemon=True).start()
 
         _increment_view_count(db, article["article_id"])
-        return _enrich_sentences(article, db)
+        return _enrich_sentences(article, db, dedup=False)
 
     # No article at all — generate (only slow path: first visit ever)
     # patch_ai_budget_everywhere: this is a full paid generation, reachable by a plain GET for any string or URL,
@@ -602,7 +650,11 @@ def insert_sentence_endpoint(req: InsertRequest, db: Session = Depends(get_db)):
     if already:
         return {"inserted": [{"sentence_id": already[0], "text": text, "post_id": post_id}]}
 
-    sid = insert_sentence(db, req.section_id, req.after_sentence_id, text)
+    try:
+        sid = insert_sentence(db, req.section_id, req.after_sentence_id, text)
+    except ValueError:  # patch_insert_same_section
+        db.rollback()
+        raise HTTPException(400, "after_sentence_id is not a sentence of this section")
     try:
         _ensure_sentence_in_claim_db(db, text)
     except Exception:

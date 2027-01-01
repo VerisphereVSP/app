@@ -162,7 +162,7 @@ def with_permit_cost(total_vsp: float, charge_vsp: float, full_total_vsp: float,
 
 
 def fee_floor_refusal(floor_total_vsp: float, onchain_fee_vsp: float, displayed_vsp, exempt: bool,
-                      stale_factor: float, quote_is_ours: bool, balance_wei: int):
+                      stale_factor: float, quote_is_ours: bool, balance_wei: int, pull_wei: int = 0):
     """patch_relay_fee_floor_first: why a request is refused BEFORE the relay pays for a permit, or None.
 
     `floor_total_vsp` is the fee for the least gas this request can be billed (half its gas limit plus the
@@ -175,9 +175,11 @@ def fee_floor_refusal(floor_total_vsp: float, onchain_fee_vsp: float, displayed_
                                      quote_is_ours=quote_is_ours)
     except FeeQuoteRejected as e:
         return str(e)
-    need_wei = int(round(charge * 1e18)) + int(round(float(onchain_fee_vsp) * 1e18))
+    # patch_fee_and_action_together: what the action itself takes from the wallet (`pull_wei`: the stake, or the
+    # posting fee — which is the on-chain fee, so the larger of the two is counted, not both) plus the least fee
+    need_wei = int(round(charge * 1e18)) + max(int(round(float(onchain_fee_vsp) * 1e18)), int(pull_wei))
     if int(balance_wei) < need_wei:
-        return (f"Insufficient VSP for relay fee: need at least {need_wei / 1e18:.4f} VSP, "
+        return (f"Insufficient VSP for this action and its relay fee: need at least {need_wei / 1e18:.4f} VSP, "
                 f"have {int(balance_wei) / 1e18:.4f}")
     return None
 
