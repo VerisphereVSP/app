@@ -204,7 +204,8 @@ class TestWiring:
         assert self.SRC.count("relay_charge(quote[\"fee_total_vsp\"], onchain_fee_vsp, body.fee_quote_vsp,") == 1
         # patch_relay_quote_book: the estimate records what it quoted; the submission asks whether the quote is ours
         assert self.SRC.count('_quote_book.remember(from_, to, calldata_hex, q["fee_total_vsp"])') == 1
-        assert self.SRC.count("quote_is_ours=_quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp))") == 1
+        # since 2027-01-01 a request the relay pays permits for accepts only a quote issued to its sender
+        assert self.SRC.count("quote_is_ours=_quote_book.issued(") == 1 and self.SRC.count("named_only=permits_paid > 0))") == 1
         assert "except FeeQuoteRejected as fq_err:" in self.SRC and "raise HTTPException(400, str(fq_err))" in self.SRC
         # nothing else in the module assigns the charge
         tree = ast.parse(self.SRC)

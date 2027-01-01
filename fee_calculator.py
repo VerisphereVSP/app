@@ -329,9 +329,14 @@ class QuoteBook:
             while len(self._d) > self.max:
                 self._d.popitem(last=False)
 
-    def issued(self, sender, to, calldata_hex, displayed_vsp, now=None) -> bool:
+    def issued(self, sender, to, calldata_hex, displayed_vsp, now=None, named_only: bool = False) -> bool:
         """True when the relay issued exactly this total, to this sender (or to no named sender), for this exact
-        call, within the time limit."""
+        call, within the time limit.
+
+        patch_quote_named_for_permits (reports of 2026-12-25 and 2027-01-01): a quote asked for without a sender
+        is priced without any permit, because the relay cannot know whose allowances to look at. With
+        named_only=True such a quote does not count: a request the relay pays permits for gets the tolerance of
+        "a quote we issued" only for a quote issued to that sender, which included them."""
         import math
         try:
             shown = float(displayed_vsp)
@@ -341,7 +346,10 @@ class QuoteBook:
             return False
         now = time() if now is None else float(now)
         with self._lock:
-            for k in (self._key(sender, to, calldata_hex), self._key("", to, calldata_hex)):
+            keys = [self._key(sender, to, calldata_hex)]
+            if not named_only:
+                keys.append(self._key("", to, calldata_hex))
+            for k in keys:
                 for fee, ts in self._d.get(k, []):
                     if now - ts <= self.ttl and math.isclose(fee, shown, rel_tol=1e-9, abs_tol=1e-12):
                         return True

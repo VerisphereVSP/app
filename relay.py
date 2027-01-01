@@ -550,10 +550,16 @@ def _refuse_before_permits(body, calldata_hex: str, exempt: bool) -> None:
     onchain_fee_vsp = _onchain_fee_vsp(bytes.fromhex(calldata_hex))
     floor_units = _billed_gas(int(req.gas) + RELAY_OUTER_GAS_OVERHEAD, 0) + _collect_gas_billed()
     floor = _quote_or_503(floor_units, onchain_fee_vsp)
-    ours = _quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp)
-    balance = int(_vsp_reads().functions.balanceOf(Web3.to_checksum_address(req.from_)).call())
+    # patch_quote_named_for_permits: this request comes with permits, so only a quote issued to this sender counts
+    ours = _quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp, named_only=True)
+    owner = Web3.to_checksum_address(req.from_)
+    balance = int(_vsp_reads().functions.balanceOf(owner).call())
+    # patch_fee_and_action_together (report of 2027-01-01): the wallet has to cover what the action takes AND
+    # the least fee. Each was checked against the balance by itself, so a wallet that could pay either one but
+    # not both still had its permits paid for, and was refused afterwards.
+    pull = relay_permits.action_pull_wei(calldata_hex, _held_on_post(owner, calldata_hex), relay_guard.POSTING_FEE_WEI)
     why = relay_permits.fee_floor_refusal(floor["fee_total_vsp"], onchain_fee_vsp, body.fee_quote_vsp, exempt,
-                                          RELAY_FEE_QUOTE_STALE_FACTOR, ours, balance)
+                                          RELAY_FEE_QUOTE_STALE_FACTOR, ours, balance, pull_wei=pull)
     if why:
         raise HTTPException(400, why)
 
@@ -994,7 +1000,9 @@ def _relay_verified_flow(body: RelayRequest, db: Session, held: list):
             # patch_relay_quote_book: the stale-factor tolerance applies only to a quote this relay issued itself
             fee_total_vsp, fee_charge_vsp = relay_charge(quote["fee_total_vsp"], onchain_fee_vsp, body.fee_quote_vsp,
                                                          _is_exempt, RELAY_FEE_QUOTE_STALE_FACTOR,
-                                                         quote_is_ours=_quote_book.issued(req.from_, req.to, calldata_hex, body.fee_quote_vsp))
+                                                         quote_is_ours=_quote_book.issued(
+                                                             req.from_, req.to, calldata_hex, body.fee_quote_vsp,
+                                                             named_only=permits_paid > 0))  # patch_quote_named_for_permits
         except FeeQuoteRejected as fq_err:
             raise HTTPException(400, str(fq_err))
         if permits_paid:

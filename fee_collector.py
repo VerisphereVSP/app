@@ -219,8 +219,10 @@ def _ref_bytes32(tx_hash: str) -> bytes:
 def _wallet():
     """The relay wallet (KMS-backed, patch_kms_relay) — imported lazily so the
     worker only touches the signer when there is a fee to collect."""
-    from relay_wallet import w3, account, sign_and_send, TxRevertedError
-    return w3, account, sign_and_send, TxRevertedError
+    # patch_fee_send_confirmed: the signer that raises when the receipt does not arrive — a fee is recorded as
+    # collected only once its transaction is seen to have succeeded
+    from relay_wallet import w3, account, sign_and_send_confirmed, TxRevertedError
+    return w3, account, sign_and_send_confirmed, TxRevertedError
 
 
 def _send_collect(user: str, amount_wei: int, treasury: str, token: str, wallet=None, tx_hash: str = "") -> str:
@@ -245,6 +247,16 @@ def _send_collect(user: str, amount_wei: int, treasury: str, token: str, wallet=
         if FEE_COLLECTOR_ADDRESS:
             logger.info("fee collect legacy transferFrom (allowance not yet on the FeeCollector) user=%s", user[:10])
     return sign_and_send(tx)
+
+
+def sent_unconfirmed(err) -> bool:
+    """patch_fee_send_confirmed: was the transaction handed to the network without its outcome being seen? Then
+    the row stays claimed and a later pass settles it from the chain; nothing is sent again on this error."""
+    try:
+        from tx_signer import TxTimeoutError
+    except Exception:
+        return False
+    return isinstance(err, TxTimeoutError)
 
 
 def collect_due_fees(db, *, send=None, find=None, find_since=None, head=None, limit: int = BATCH) -> dict:
@@ -335,11 +347,9 @@ def collect_due_fees(db, *, send=None, find=None, find_since=None, head=None, li
                         row.id, row.user_address[:10], float(row.fee_charge_vsp), fee_tx)
         except Exception as e:
             db.rollback()
-            try:
-                from tx_signer import TxOutcomeUnknownError
-            except Exception:
-                TxOutcomeUnknownError = ()
-            if TxOutcomeUnknownError and isinstance(e, TxOutcomeUnknownError):
+            # patch_fee_send_confirmed: TxTimeoutError, the base class, so a plain receipt timeout is handled the
+            # same way as an RPC failure after the broadcast (its subclass): in both the transfer may still land
+            if sent_unconfirmed(e):
                 # sent, outcome not seen: the row stays claimed and is settled from the chain by a later pass
                 out["retried"] += 1
                 logger.warning("fee collection sent but not confirmed: tx_log %d (%s) — left claimed", row.id, e)
